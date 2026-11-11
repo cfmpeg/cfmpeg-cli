@@ -21,8 +21,8 @@ mod upload;
 
 use crate::api::{
     ApiClient, CompleteIngestRequest, CompletedMultipartUpload, CreateJobRequest,
-    CreateJobResponse, IngestMode, InputSource, JobInput, JobOutputResponse, OutputDeliveryMode,
-    OutputDeliveryRequest, StartJobRequest, UsageResponse,
+    CreateJobResponse, IngestMode, InputSource, JobExecution, JobInput, JobOutputResponse,
+    OutputDeliveryMode, OutputDeliveryRequest, StartJobRequest, UsageResponse,
 };
 use crate::cli::{AuthAction, Command, ConfigAction};
 use crate::config::Config;
@@ -305,6 +305,9 @@ async fn run_encode(ffmpeg_args: &[String], options: EncodeOptions) -> Result<i3
     };
 
     eprintln!("  {} job {}", style("->").cyan(), style(&job.job_id).dim());
+    if let Some(size) = describe_job_size(&job.execution) {
+        eprintln!("  {} {size}", style("->").cyan());
+    }
     eprintln!("  {} starting remote execution", style("->").cyan());
 
     // Set once the job has completed on the server. From then on a failure is
@@ -714,6 +717,32 @@ fn format_file_size(bytes: u64) -> String {
     }
 }
 
+/// One line naming the machine a job runs on and its price, or `None` when the
+/// server did not say.
+fn describe_job_size(execution: &JobExecution) -> Option<String> {
+    let cores = execution.cpu()?;
+    let memory_mb = execution.memory_mb()?;
+    let memory = if memory_mb % 1024 == 0 {
+        format!("{} GiB", memory_mb / 1024)
+    } else {
+        format!("{:.1} GiB", memory_mb as f64 / 1024.0)
+    };
+    let cores_label = if cores == 1 { "core" } else { "cores" };
+    let chosen = if execution.sized_automatically {
+        ", sized for this job"
+    } else {
+        ""
+    };
+    let price = execution
+        .per_minute_millicents
+        .map(|millicents| format!(", ${:.3}/min", millicents as f64 / 100_000.0))
+        .unwrap_or_default();
+
+    Some(format!(
+        "{cores} {cores_label} \u{b7} {memory}{chosen}{price}"
+    ))
+}
+
 async fn show_version() -> Result<()> {
     println!("cfmpeg {}", env!("CARGO_PKG_VERSION"));
 
@@ -782,10 +811,11 @@ struct DisplayConfig {
 #[cfg(test)]
 mod tests {
     use super::{
-        fallback_policy, format_file_size, format_money_from_millicents, format_usage_report,
-        local_output_summary_lines, remote_wait_timeout_seconds, should_fallback_to_local,
-        Fallback,
+        describe_job_size, fallback_policy, format_file_size, format_money_from_millicents,
+        format_usage_report, local_output_summary_lines, remote_wait_timeout_seconds,
+        should_fallback_to_local, Fallback,
     };
+    use crate::api::JobExecution;
     use crate::api::UsageResponse;
     use crate::error::CfmpegError;
     use crate::parser::Output;
@@ -847,6 +877,43 @@ mod tests {
         }]);
 
         assert_eq!(lines, vec!["/tmp/missing-cfmpeg-output.mp4".to_string()]);
+    }
+
+    fn job_execution(json: &str) -> JobExecution {
+        serde_json::from_str(json).expect("execution should deserialize")
+    }
+
+    #[test]
+    fn describes_a_size_the_server_chose() {
+        let execution = job_execution(
+            r#"{"resolved": {"cpu": 32, "memory_mb": 131072}, "sized_automatically": true, "per_minute_millicents": 16880}"#,
+        );
+
+        assert_eq!(
+            describe_job_size(&execution).as_deref(),
+            Some("32 cores \u{b7} 128 GiB, sized for this job, $0.169/min")
+        );
+    }
+
+    #[test]
+    fn describes_a_size_the_caller_chose() {
+        let execution = job_execution(
+            r#"{"resolved": {"cpu": 1, "memory_mb": 1536}, "sized_automatically": false, "per_minute_millicents": 394}"#,
+        );
+
+        assert_eq!(
+            describe_job_size(&execution).as_deref(),
+            Some("1 core \u{b7} 1.5 GiB, $0.004/min")
+        );
+    }
+
+    #[test]
+    fn says_nothing_about_size_when_the_server_did_not_report_one() {
+        assert_eq!(describe_job_size(&JobExecution::default()), None);
+        assert_eq!(
+            describe_job_size(&job_execution(r#"{"resolved": []}"#)),
+            None
+        );
     }
 
     #[test]

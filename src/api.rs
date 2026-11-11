@@ -45,6 +45,35 @@ pub struct CreateJobResponse {
     pub ingest: JobIngest,
     #[serde(default)]
     pub output_delivery: JobOutputDelivery,
+    #[serde(default)]
+    pub execution: JobExecution,
+}
+
+/// The machine size the server gave a job and what that size costs.
+#[derive(Debug, Default, Deserialize)]
+pub struct JobExecution {
+    /// Left as raw JSON because the server sends an empty list when nothing was resolved.
+    #[serde(default)]
+    pub resolved: serde_json::Value,
+    /// True when the server chose the size because the caller did not.
+    #[serde(default)]
+    pub sized_automatically: bool,
+    #[serde(default)]
+    pub per_minute_millicents: Option<u64>,
+}
+
+impl JobExecution {
+    /// Cores the job runs on, when the server reported them.
+    pub fn cpu(&self) -> Option<u64> {
+        self.resolved.get("cpu").and_then(serde_json::Value::as_u64)
+    }
+
+    /// Memory the job runs with, in MiB, when the server reported it.
+    pub fn memory_mb(&self) -> Option<u64> {
+        self.resolved
+            .get("memory_mb")
+            .and_then(serde_json::Value::as_u64)
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -757,6 +786,46 @@ mod tests {
 
         assert_eq!(response.ingest.mode, IngestMode::SegmentedUpload);
         assert_eq!(response.ingest.segment_duration_seconds, Some(90));
+    }
+
+    #[test]
+    fn deserializes_the_size_a_job_was_given() {
+        let response: CreateJobResponse = serde_json::from_str(
+            r#"{
+                "job_id": "job_123",
+                "uploads": [],
+                "execution": {
+                    "requested": [],
+                    "resolved": {"profile": "balanced", "cpu": 32, "memory_mb": 131072, "timeout_seconds": 3600},
+                    "sized_automatically": true,
+                    "per_minute_millicents": 16880
+                }
+            }"#,
+        )
+        .expect("sized job response should deserialize");
+
+        assert_eq!(response.execution.cpu(), Some(32));
+        assert_eq!(response.execution.memory_mb(), Some(131_072));
+        assert!(response.execution.sized_automatically);
+        assert_eq!(response.execution.per_minute_millicents, Some(16_880));
+    }
+
+    #[test]
+    fn tolerates_responses_without_a_resolved_size() {
+        let older: CreateJobResponse =
+            serde_json::from_str(r#"{"job_id": "job_123", "uploads": []}"#)
+                .expect("response without execution should deserialize");
+        let empty: CreateJobResponse = serde_json::from_str(
+            r#"{"job_id": "job_123", "uploads": [], "execution": {"requested": [], "resolved": []}}"#,
+        )
+        .expect("response with an empty resolved list should deserialize");
+
+        for response in [older, empty] {
+            assert_eq!(response.execution.cpu(), None);
+            assert_eq!(response.execution.memory_mb(), None);
+            assert!(!response.execution.sized_automatically);
+            assert_eq!(response.execution.per_minute_millicents, None);
+        }
     }
 
     #[test]
