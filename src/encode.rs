@@ -14,7 +14,6 @@ use crate::{download, fallback, job, local_output, stream, transfer, upload};
 use console::style;
 use reqwest::Client;
 use std::cell::Cell;
-use std::sync::atomic::{AtomicBool, Ordering};
 
 /// cfmpeg's own flags for an encode run.
 pub(super) struct EncodeOptions {
@@ -327,38 +326,15 @@ async fn run_remote_job(
                 .await?;
 
             if use_progressive_batches {
-                let stop_downloads = AtomicBool::new(false);
                 let download = download::download_progressive_batches(
                     api,
                     http_client,
                     &job.job_id,
                     &parsed.outputs[0].path,
-                    &stop_downloads,
+                    job_completed,
                     parsed.overwrite,
                 );
-                let completion = async {
-                    let completed = wait_for_job().await;
-                    stop_downloads.store(true, Ordering::Relaxed);
-                    completed
-                };
-                tokio::pin!(download, completion);
-
-                // Batches download while the job runs. A failed job drops the
-                // download at once; a completed job lets it fetch the rest.
-                let mut downloaded = None;
-                let completed = loop {
-                    tokio::select! {
-                        completed = &mut completion => break completed,
-                        result = &mut download, if downloaded.is_none() => {
-                            downloaded = Some(result);
-                        }
-                    }
-                };
-                completed?;
-                match downloaded {
-                    Some(result) => result?,
-                    None => download.await?,
-                }
+                job::wait_with_progressive_download(wait_for_job(), download).await?;
 
                 eprintln!();
                 local_output::print_completion(&parsed.outputs);

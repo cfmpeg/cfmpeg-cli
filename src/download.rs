@@ -8,10 +8,10 @@ use futures::{stream, StreamExt};
 use indicatif::ProgressBar;
 use reqwest::header::CONTENT_RANGE;
 use reqwest::Client;
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::atomic::{AtomicBool, Ordering};
 use tokio::io::{AsyncSeekExt, AsyncWriteExt};
 use tokio::process::Command;
 
@@ -65,13 +65,13 @@ pub fn print_output_urls(remote_outputs: &[OutputFile]) {
     }
 }
 
-/// Polls a running job's batches, then reconciles against its final listing.
+/// Polls batches until completion is observed through the listing or the job monitor.
 pub async fn download_progressive_batches(
     api: &ApiClient,
     client: &Client,
     job_id: &str,
     target_path: &Path,
-    stop: &AtomicBool,
+    job_completed: &Cell<bool>,
     overwrite: Overwrite,
 ) -> Result<()> {
     let mut files = BatchFiles::new()?;
@@ -81,7 +81,7 @@ pub async fn download_progressive_batches(
         let complete = response.complete;
         files.download_listing(client, response).await?;
 
-        if stop.load(Ordering::Relaxed) || complete {
+        if job_completed.get() || complete {
             break;
         }
 

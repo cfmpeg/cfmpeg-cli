@@ -54,6 +54,25 @@ pub async fn run_remote_work<T>(
     outcome
 }
 
+/// Downloads batches while monitoring the job and gives remote completion errors priority.
+pub async fn wait_with_progressive_download(
+    completion: impl Future<Output = Result<()>>,
+    download: impl Future<Output = Result<()>>,
+) -> Result<()> {
+    tokio::pin!(download, completion);
+
+    tokio::select! {
+        completed = &mut completion => {
+            completed?;
+            download.await
+        }
+        downloaded = &mut download => {
+            completion.await?;
+            downloaded
+        }
+    }
+}
+
 /// Asks the server to cancel `job_id` and reports the outcome in one line on
 /// stderr. A second interrupt gives up on the request.
 pub async fn cancel_remote_job(api: &ApiClient, job_id: &str, interrupts: &mut Interrupts) {
@@ -258,9 +277,61 @@ fn update_progress_bar(progress: &ProgressBar, job_progress: &JobProgress) {
 
 #[cfg(test)]
 mod tests {
-    use super::{should_retry_poll_error, terminal_result};
+    use super::{should_retry_poll_error, terminal_result, wait_with_progressive_download};
     use crate::api::JobState;
     use crate::error::CfmpegError;
+    use tokio::sync::oneshot;
+
+    #[tokio::test]
+    async fn early_batch_download_failure_waits_for_the_remote_result() {
+        for job_failed in [false, true] {
+            let (transfer_finished, wait_for_transfer) = oneshot::channel();
+            let download = async {
+                transfer_finished.send(()).expect("signal transfer result");
+                Err(CfmpegError::Protocol("listing unavailable".to_string()))
+            };
+            let completion = async {
+                wait_for_transfer.await.expect("wait for transfer result");
+                if job_failed {
+                    Err(CfmpegError::JobFailed("encode failed".to_string()))
+                } else {
+                    Ok(())
+                }
+            };
+
+            let error = wait_with_progressive_download(completion, download)
+                .await
+                .expect_err("either the encode or the transfer failed");
+
+            match (job_failed, error) {
+                (true, CfmpegError::JobFailed(message)) => assert_eq!(message, "encode failed"),
+                (false, CfmpegError::Protocol(message)) => {
+                    assert_eq!(message, "listing unavailable")
+                }
+                (_, other) => panic!("unexpected error: {other}"),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn completed_job_waits_for_the_remaining_download() {
+        let (job_finished, wait_for_job) = oneshot::channel();
+        let completion = async {
+            job_finished.send(()).expect("signal job result");
+            Ok(())
+        };
+        let download = async {
+            wait_for_job.await.expect("wait for job result");
+            Err(CfmpegError::Protocol(
+                "final listing unavailable".to_string(),
+            ))
+        };
+
+        assert!(matches!(
+            wait_with_progressive_download(completion, download).await,
+            Err(CfmpegError::Protocol(message)) if message == "final listing unavailable"
+        ));
+    }
 
     fn failure_message(state: JobState, error: Option<&str>) -> String {
         match terminal_result(&state, error.map(str::to_string)) {
