@@ -12,13 +12,14 @@ use std::cell::Cell;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use tokio::io::{AsyncSeekExt, AsyncWriteExt};
+use tokio::io::{AsyncSeekExt, AsyncWriteExt, BufWriter};
 use tokio::process::Command;
 
 const PARALLEL_DOWNLOAD_THRESHOLD_BYTES: u64 = 128 * 1024 * 1024;
 const PARALLEL_DOWNLOAD_CHUNK_SIZE_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_CONCURRENT_DOWNLOADS: usize = 8;
-const PROGRESSIVE_BATCH_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_secs(2);
+const MAX_CONCURRENT_FILE_DOWNLOADS: usize = 4;
+const PROGRESSIVE_BATCH_POLL_BACKOFF_MS: [u64; 4] = [300, 600, 1000, 2000];
 
 pub async fn download_outputs(
     client: &Client,
@@ -43,17 +44,38 @@ pub async fn download_outputs(
         .map(|output| (output.remote_name.clone(), output.path.clone()))
         .collect();
 
-    for (index, remote_output) in remote_outputs.iter().enumerate() {
-        let target_path = requested_by_name
-            .remove(&remote_output.filename)
-            .or_else(|| {
-                requested_outputs
-                    .get(index)
-                    .map(|output| output.path.clone())
-            })
-            .unwrap_or_else(|| default_dir.join(&remote_output.filename));
+    let targets: Vec<(&OutputFile, PathBuf)> = remote_outputs
+        .iter()
+        .enumerate()
+        .map(|(index, remote_output)| {
+            let target_path = requested_by_name
+                .remove(&remote_output.filename)
+                .or_else(|| {
+                    requested_outputs
+                        .get(index)
+                        .map(|output| output.path.clone())
+                })
+                .unwrap_or_else(|| default_dir.join(&remote_output.filename));
+            (remote_output, target_path)
+        })
+        .collect();
 
-        download_file(client, remote_output, &target_path, overwrite).await?;
+    if targets.len() == 1 {
+        let (remote_output, target_path) = &targets[0];
+        download_file(client, remote_output, target_path, overwrite).await?;
+        return Ok(());
+    }
+
+    let results: Vec<Result<()>> = stream::iter(targets)
+        .map(|(remote_output, target_path)| async move {
+            download_file(client, remote_output, &target_path, overwrite).await
+        })
+        .buffer_unordered(MAX_CONCURRENT_FILE_DOWNLOADS)
+        .collect()
+        .await;
+
+    for result in results {
+        result?;
     }
 
     Ok(())
@@ -75,17 +97,26 @@ pub async fn download_progressive_batches(
     overwrite: Overwrite,
 ) -> Result<()> {
     let mut files = BatchFiles::new()?;
+    let mut idle_polls: usize = 0;
 
     loop {
         let response = api.get_output_batches(job_id).await?;
         let complete = response.complete;
+        let downloaded_before = files.downloaded.len();
         files.download_listing(client, response).await?;
 
         if job_completed.get() || complete {
             break;
         }
 
-        tokio::time::sleep(PROGRESSIVE_BATCH_POLL_INTERVAL).await;
+        if files.downloaded.len() > downloaded_before {
+            idle_polls = 0;
+        }
+        let delay_ms = PROGRESSIVE_BATCH_POLL_BACKOFF_MS
+            [idle_polls.min(PROGRESSIVE_BATCH_POLL_BACKOFF_MS.len() - 1)];
+        idle_polls = idle_polls.saturating_add(1);
+
+        tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
     }
 
     files
@@ -136,27 +167,47 @@ impl BatchFiles {
             ));
         }
 
-        for batch in listing.batches {
-            if self.downloaded.contains_key(&batch.index) {
-                continue;
-            }
+        let pending: Vec<(u32, OutputFile, PathBuf)> = listing
+            .batches
+            .into_iter()
+            .filter(|batch| !self.downloaded.contains_key(&batch.index))
+            .map(|batch| {
+                let batch_path = self
+                    .directory
+                    .path()
+                    .join(format!("batch_{:05}.mp4", batch.index));
+                (
+                    batch.index,
+                    OutputFile {
+                        filename: batch.filename,
+                        download_url: batch.download_url,
+                        size_bytes: batch.size_bytes,
+                    },
+                    batch_path,
+                )
+            })
+            .collect();
 
-            let batch_path = self
-                .directory
-                .path()
-                .join(format!("batch_{:05}.mp4", batch.index));
-            download_file(
-                client,
-                &OutputFile {
-                    filename: batch.filename,
-                    download_url: batch.download_url,
-                    size_bytes: batch.size_bytes,
-                },
-                &batch_path,
-                Overwrite::Allowed,
-            )
-            .await?;
-            self.downloaded.insert(batch.index, batch_path);
+        if pending.len() <= 1 {
+            for (index, output_file, batch_path) in pending {
+                download_file(client, &output_file, &batch_path, Overwrite::Allowed).await?;
+                self.downloaded.insert(index, batch_path);
+            }
+            return Ok(());
+        }
+
+        let results: Vec<Result<(u32, PathBuf)>> = stream::iter(pending)
+            .map(|(index, output_file, batch_path)| async move {
+                download_file(client, &output_file, &batch_path, Overwrite::Allowed).await?;
+                Ok((index, batch_path))
+            })
+            .buffer_unordered(MAX_CONCURRENT_FILE_DOWNLOADS)
+            .collect()
+            .await;
+
+        for result in results {
+            let (index, batch_path) = result?;
+            self.downloaded.insert(index, batch_path);
         }
 
         Ok(())
@@ -291,10 +342,11 @@ async fn download_file_sequential(
         });
     }
 
-    let mut file = tokio::fs::OpenOptions::new()
+    let file = tokio::fs::OpenOptions::new()
         .write(true)
         .open(target_path)
         .await?;
+    let mut writer = BufWriter::with_capacity(256 * 1024, file);
     let mut stream = response.bytes_stream();
     let mut received = 0u64;
 
@@ -304,12 +356,12 @@ async fn download_file_sequential(
             reason: error.to_string(),
         })?;
 
-        file.write_all(&chunk).await?;
+        writer.write_all(&chunk).await?;
         received += chunk.len() as u64;
         progress.inc(chunk.len() as u64);
     }
 
-    file.flush().await?;
+    writer.flush().await?;
 
     // The API reports a size of 0 when it does not know it.
     if remote_output.size_bytes > 0 && received != remote_output.size_bytes {

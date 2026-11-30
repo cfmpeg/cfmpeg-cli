@@ -5,10 +5,11 @@ use crate::error::{CfmpegError, Result};
 use crate::transfer::{file_name_or, retry_with_backoff, signed_put, transfer_progress_bar};
 use futures::stream::{self, StreamExt};
 use indicatif::ProgressBar;
-use reqwest::header::{HeaderMap, ETAG};
+use reqwest::header::{HeaderMap, CONTENT_LENGTH, ETAG};
 use reqwest::Client;
 use std::path::Path;
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
+use tokio_util::io::ReaderStream;
 
 const MIN_CONCURRENT_UPLOADS: usize = 6;
 const MAX_CONCURRENT_UPLOADS: usize = 24;
@@ -61,8 +62,9 @@ async fn direct_upload(
     target: &UploadTarget,
     progress: &ProgressBar,
 ) -> Result<()> {
-    let data = tokio::fs::read(file_path).await?;
-    let data_len = data.len() as u64;
+    let data_len = tokio::fs::metadata(file_path).await?.len();
+    let file = tokio::fs::File::open(file_path).await?;
+    let body = reqwest::Body::wrap_stream(ReaderStream::new(file));
 
     let response = signed_put(
         client,
@@ -70,7 +72,8 @@ async fn direct_upload(
         &target.headers,
         "application/octet-stream",
     )
-    .body(data)
+    .header(CONTENT_LENGTH, data_len.to_string())
+    .body(body)
     .send()
     .await
     .map_err(|error| CfmpegError::Upload {

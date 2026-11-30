@@ -12,6 +12,7 @@ use crate::parser::{self, Input, ParsedCommand};
 use crate::remote::RemoteExecutionOptions;
 use crate::{download, fallback, job, local_output, segmented_upload, stream, transfer, upload};
 use console::style;
+use futures::StreamExt;
 use reqwest::Client;
 use std::cell::Cell;
 
@@ -310,15 +311,16 @@ async fn run_remote_job(
             }
             eprintln!();
 
-            api.prepare_job(&job.job_id).await?;
-            let segment_count = segmented_upload::upload_segmented_file(
-                api,
-                http_client,
-                input_path,
-                &job.job_id,
-                &job.ingest,
-            )
-            .await?;
+            let (_, segment_count) = tokio::try_join!(
+                api.prepare_job(&job.job_id),
+                segmented_upload::upload_segmented_file(
+                    api,
+                    http_client,
+                    input_path,
+                    &job.job_id,
+                    &job.ingest,
+                ),
+            )?;
             eprintln!();
             api.complete_segmented_ingest(&job.job_id, &CompleteIngestRequest { segment_count })
                 .await?;
@@ -351,7 +353,50 @@ async fn run_remote_job(
             let mut multipart_uploads = Vec::new();
 
             if !local_inputs.is_empty() {
-                if let Err(error) = api.prepare_job(&job.job_id).await {
+                eprintln!();
+
+                let upload_all = async {
+                    if local_inputs.len() == 1 {
+                        let parts =
+                            upload::upload_file(http_client, &local_inputs[0], &job.uploads[0])
+                                .await?;
+                        let mut completed = Vec::new();
+                        if !parts.is_empty() {
+                            completed.push(CompletedMultipartUpload {
+                                file_id: job.uploads[0].file_id,
+                                parts,
+                            });
+                        }
+                        Ok::<Vec<CompletedMultipartUpload>, CfmpegError>(completed)
+                    } else {
+                        let results: Vec<Result<Option<CompletedMultipartUpload>>> =
+                            futures::stream::iter(local_inputs.iter().zip(&job.uploads))
+                                .map(|(path, target)| async move {
+                                    let parts =
+                                        upload::upload_file(http_client, path, target).await?;
+                                    Ok((!parts.is_empty()).then_some(CompletedMultipartUpload {
+                                        file_id: target.file_id,
+                                        parts,
+                                    }))
+                                })
+                                .buffer_unordered(4)
+                                .collect()
+                                .await;
+
+                        let mut completed = Vec::new();
+                        for result in results {
+                            if let Some(entry) = result? {
+                                completed.push(entry);
+                            }
+                        }
+                        Ok(completed)
+                    }
+                };
+
+                let (prepare_result, upload_result) =
+                    tokio::join!(api.prepare_job(&job.job_id), upload_all);
+
+                if let Err(error) = prepare_result {
                     eprintln!(
                         "  warning: remote worker warmup failed; continuing with the normal start path."
                     );
@@ -359,18 +404,7 @@ async fn run_remote_job(
                     eprintln!();
                 }
 
-                eprintln!();
-
-                for (path, target) in local_inputs.iter().zip(&job.uploads) {
-                    let parts = upload::upload_file(http_client, path, target).await?;
-
-                    if !parts.is_empty() {
-                        multipart_uploads.push(CompletedMultipartUpload {
-                            file_id: target.file_id,
-                            parts,
-                        });
-                    }
-                }
+                multipart_uploads = upload_result?;
                 eprintln!();
             }
 

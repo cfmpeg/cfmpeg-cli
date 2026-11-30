@@ -13,7 +13,7 @@ use std::future::Future;
 use std::time::Duration;
 
 pub const DEFAULT_JOB_TIMEOUT_SECS: u64 = 3600;
-const POLL_INTERVAL: Duration = Duration::from_secs(2);
+const POLL_BACKOFF_MS: [u64; 5] = [200, 400, 800, 1500, 2000];
 const MAX_TRANSIENT_POLL_ERRORS: u8 = 30;
 
 /// Runs the client side of a remote job and cancels the job on the server when
@@ -198,11 +198,16 @@ async fn poll_progress(
     timeout_seconds: u64,
 ) -> Result<()> {
     let mut transient_errors = 0u8;
+    let mut poll_attempt: usize = 0;
 
     loop {
         if tokio::time::Instant::now() > deadline {
             return Err(CfmpegError::JobTimeout(timeout_seconds));
         }
+
+        let delay =
+            Duration::from_millis(POLL_BACKOFF_MS[poll_attempt.min(POLL_BACKOFF_MS.len() - 1)]);
+        poll_attempt = poll_attempt.saturating_add(1);
 
         let status = match api.get_job_status(job_id).await {
             Ok(status) => {
@@ -219,7 +224,7 @@ async fn poll_progress(
                 progress.set_message(format!(
                     "retrying status ({transient_errors}/{MAX_TRANSIENT_POLL_ERRORS})"
                 ));
-                tokio::time::sleep(POLL_INTERVAL).await;
+                tokio::time::sleep(delay).await;
                 continue;
             }
             Err(error) => return Err(error),
@@ -236,7 +241,7 @@ async fn poll_progress(
             update_progress_bar(progress, job_progress);
         }
 
-        tokio::time::sleep(POLL_INTERVAL).await;
+        tokio::time::sleep(delay).await;
     }
 }
 

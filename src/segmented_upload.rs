@@ -6,10 +6,12 @@ use crate::api::{
 use crate::error::{CfmpegError, Result};
 use crate::media_tools::ffmpeg_binary;
 use crate::transfer::{file_name_or, retry_with_backoff, signed_put, transfer_progress_bar};
-use futures::stream::{self, StreamExt};
+use futures::stream::FuturesUnordered;
+use futures::StreamExt;
 use indicatif::ProgressBar;
 use reqwest::header::CONTENT_LENGTH;
 use reqwest::Client;
+use std::collections::{BTreeSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use tokio::process::Command;
@@ -17,6 +19,7 @@ use tokio_util::io::ReaderStream;
 
 const MIN_CONCURRENT_SEGMENT_UPLOADS: usize = 2;
 const MAX_CONCURRENT_SEGMENT_UPLOADS: usize = 8;
+const MAX_SEGMENT_TARGET_BATCH_SIZE: usize = 64;
 
 struct SegmentUploadContext<'a> {
     api: &'a ApiClient,
@@ -29,7 +32,11 @@ struct SegmentUploadContext<'a> {
 
 #[derive(Default)]
 struct SegmentUploadState {
-    next_upload_index: u32,
+    next_discovered_index: u32,
+    queued_segments: VecDeque<(u32, PathBuf, SegmentUploadTarget)>,
+    completed_indices: BTreeSet<u32>,
+    contiguous_uploaded_count: u32,
+    last_reported_count: u32,
     uploaded_bytes: u64,
 }
 
@@ -98,15 +105,32 @@ pub async fn upload_segmented_file(
         progress: &progress,
         total_bytes: file_size,
     };
+    let concurrency = segment_upload_concurrency(file_size);
+    let mut in_flight = FuturesUnordered::new();
 
     loop {
-        upload_closed_segments(&context, &mut state, false).await?;
+        enqueue_ready_segments(&context, &mut state, false).await?;
+        fill_upload_window(&context, &mut state, &mut in_flight, concurrency);
 
         if child.try_wait()?.is_some() {
             break;
         }
 
-        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+        if in_flight.is_empty() {
+            flush_ingest_progress(&context, &mut state, false).await?;
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            continue;
+        }
+
+        tokio::select! {
+            Some(completed) = in_flight.next() => {
+                record_uploaded_segment(&context, &mut state, completed?).await?;
+                if state.contiguous_uploaded_count >= state.last_reported_count + concurrency as u32 {
+                    flush_ingest_progress(&context, &mut state, false).await?;
+                }
+            }
+            _ = tokio::time::sleep(std::time::Duration::from_millis(50)) => {}
+        }
     }
 
     let output = child.wait_with_output().await?;
@@ -123,26 +147,37 @@ pub async fn upload_segmented_file(
         });
     }
 
-    upload_closed_segments(&context, &mut state, true).await?;
+    loop {
+        enqueue_ready_segments(&context, &mut state, true).await?;
+        fill_upload_window(&context, &mut state, &mut in_flight, concurrency);
+
+        let Some(completed) = in_flight.next().await else {
+            break;
+        };
+        record_uploaded_segment(&context, &mut state, completed?).await?;
+        if (!in_flight.is_empty() || !state.queued_segments.is_empty())
+            && state.contiguous_uploaded_count >= state.last_reported_count + concurrency as u32
+        {
+            flush_ingest_progress(&context, &mut state, false).await?;
+        }
+    }
 
     progress.finish_with_message(filename);
 
-    Ok(state.next_upload_index)
+    Ok(state.contiguous_uploaded_count)
 }
 
-async fn upload_closed_segments(
+async fn enqueue_ready_segments(
     context: &SegmentUploadContext<'_>,
     state: &mut SegmentUploadState,
     include_last_segment: bool,
 ) -> Result<()> {
-    let concurrency = segment_upload_concurrency(context.total_bytes);
-
     loop {
         let ready_segments = ready_segment_paths(
             context.segment_dir,
-            state.next_upload_index,
+            state.next_discovered_index,
             include_last_segment,
-            concurrency,
+            MAX_SEGMENT_TARGET_BATCH_SIZE,
         );
 
         if ready_segments.is_empty() {
@@ -154,7 +189,7 @@ async fn upload_closed_segments(
             .request_segment_upload_targets(
                 context.job_id,
                 &SegmentUploadTargetsRequest {
-                    start_index: state.next_upload_index,
+                    start_index: state.next_discovered_index,
                     count: ready_segments.len() as u32,
                 },
             )
@@ -168,40 +203,80 @@ async fn upload_closed_segments(
             )));
         }
 
-        let results: Vec<Result<(PathBuf, u64)>> =
-            stream::iter(ready_segments.into_iter().zip(targets))
-                .map(|((_, path), target)| {
-                    let client = context.client.clone();
-
-                    async move {
-                        let bytes_uploaded = upload_segment_file(&client, &path, &target).await?;
-
-                        Ok((path, bytes_uploaded))
-                    }
-                })
-                .buffer_unordered(concurrency)
-                .collect()
-                .await;
-
-        let uploaded_segments = results.into_iter().collect::<Result<Vec<_>>>()?;
-
-        for (path, bytes_uploaded) in uploaded_segments {
-            state.uploaded_bytes = (state.uploaded_bytes + bytes_uploaded).min(context.total_bytes);
-            context.progress.set_position(state.uploaded_bytes);
-            tokio::fs::remove_file(&path).await?;
-            state.next_upload_index += 1;
+        let discovered = ready_segments.len() as u32;
+        for ((index, path), target) in ready_segments.into_iter().zip(targets) {
+            state.queued_segments.push_back((index, path, target));
         }
+        state.next_discovered_index += discovered;
 
-        context
-            .api
-            .report_segmented_ingest_progress(
-                context.job_id,
-                &IngestProgressRequest {
-                    uploaded_segment_count: state.next_upload_index,
-                },
-            )
-            .await?;
+        if discovered < MAX_SEGMENT_TARGET_BATCH_SIZE as u32 {
+            return Ok(());
+        }
     }
+}
+
+type SegmentUploadFuture<'a> =
+    std::pin::Pin<Box<dyn std::future::Future<Output = Result<(u32, PathBuf, u64)>> + 'a>>;
+
+fn fill_upload_window<'a>(
+    context: &'a SegmentUploadContext<'a>,
+    state: &mut SegmentUploadState,
+    in_flight: &mut FuturesUnordered<SegmentUploadFuture<'a>>,
+    concurrency: usize,
+) {
+    while in_flight.len() < concurrency {
+        let Some((index, path, target)) = state.queued_segments.pop_front() else {
+            break;
+        };
+        let client = context.client.clone();
+        in_flight.push(Box::pin(async move {
+            let bytes_uploaded = upload_segment_file(&client, &path, &target).await?;
+            Ok((index, path, bytes_uploaded))
+        }));
+    }
+}
+
+async fn record_uploaded_segment(
+    context: &SegmentUploadContext<'_>,
+    state: &mut SegmentUploadState,
+    (index, path, bytes_uploaded): (u32, PathBuf, u64),
+) -> Result<()> {
+    state.uploaded_bytes = (state.uploaded_bytes + bytes_uploaded).min(context.total_bytes);
+    context.progress.set_position(state.uploaded_bytes);
+    tokio::fs::remove_file(&path).await?;
+    state.completed_indices.insert(index);
+
+    while state
+        .completed_indices
+        .remove(&state.contiguous_uploaded_count)
+    {
+        state.contiguous_uploaded_count += 1;
+    }
+
+    Ok(())
+}
+
+async fn flush_ingest_progress(
+    context: &SegmentUploadContext<'_>,
+    state: &mut SegmentUploadState,
+    force: bool,
+) -> Result<()> {
+    if !force && state.contiguous_uploaded_count <= state.last_reported_count {
+        return Ok(());
+    }
+
+    context
+        .api
+        .report_segmented_ingest_progress(
+            context.job_id,
+            &IngestProgressRequest {
+                uploaded_segment_count: state.contiguous_uploaded_count,
+            },
+        )
+        .await?;
+    state.last_reported_count = state.contiguous_uploaded_count;
+
+    Ok(())
 }
 
 fn segment_file_path(segment_dir: &Path, index: u32) -> PathBuf {
