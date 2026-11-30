@@ -2,6 +2,7 @@
 
 use crate::error::{CfmpegError, Result};
 use crate::parser::{Input, Output, Overwrite};
+use console::style;
 use std::ffi::OsString;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
@@ -155,9 +156,48 @@ fn directory_of(path: &Path) -> &Path {
     }
 }
 
+/// Prints the completed local outputs and their available file sizes.
+pub(super) fn print_completion(outputs: &[Output]) {
+    eprintln!("  {} complete.", style("ok").green().bold());
+
+    for line in local_output_summary_lines(outputs) {
+        eprintln!("  {} {line}", style("->").cyan());
+    }
+}
+
+fn local_output_summary_lines(outputs: &[Output]) -> Vec<String> {
+    outputs
+        .iter()
+        .map(|output| {
+            let size = std::fs::metadata(&output.path)
+                .ok()
+                .map(|metadata| format!(" ({})", format_file_size(metadata.len())))
+                .unwrap_or_default();
+
+            format!("{}{}", output.path.display(), size)
+        })
+        .collect()
+}
+
+fn format_file_size(bytes: u64) -> String {
+    const KIB: u64 = 1024;
+    const MIB: u64 = KIB * 1024;
+    const GIB: u64 = MIB * 1024;
+
+    if bytes < KIB {
+        format!("{bytes} B")
+    } else if bytes < MIB {
+        format!("{} KiB", bytes.div_ceil(KIB))
+    } else if bytes < GIB {
+        format!("{:.1} MiB", bytes as f64 / MIB as f64)
+    } else {
+        format!("{:.1} GiB", bytes as f64 / GIB as f64)
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{preflight, PartialOutput};
+    use super::{format_file_size, local_output_summary_lines, preflight, PartialOutput};
     use crate::error::CfmpegError;
     use crate::parser::{Input, Output, Overwrite};
     use std::fs;
@@ -361,5 +401,36 @@ mod tests {
         assert!(matches!(error, CfmpegError::OutputExists(_)));
         assert_eq!(fs::read(&target).expect("read target"), b"appeared");
         assert_eq!(entries(directory.path()), vec!["out.mp4"]);
+    }
+
+    #[test]
+    fn formats_local_output_summary_with_file_size() {
+        let temp_dir = tempfile::tempdir().expect("temp dir");
+        let output_path = temp_dir.path().join("output.mp4");
+        std::fs::write(&output_path, vec![0u8; 207_820]).expect("write output");
+
+        let lines = local_output_summary_lines(&[Output {
+            path: output_path.clone(),
+            remote_name: "output.mp4".to_string(),
+        }]);
+
+        assert_eq!(lines, vec![format!("{} (203 KiB)", output_path.display())]);
+    }
+
+    #[test]
+    fn formats_local_output_summary_without_size_when_missing() {
+        let lines = local_output_summary_lines(&[Output {
+            path: PathBuf::from("/tmp/missing-cfmpeg-output.mp4"),
+            remote_name: "output.mp4".to_string(),
+        }]);
+
+        assert_eq!(lines, vec!["/tmp/missing-cfmpeg-output.mp4".to_string()]);
+    }
+
+    #[test]
+    fn formats_file_sizes_for_completion_output() {
+        assert_eq!(format_file_size(512), "512 B");
+        assert_eq!(format_file_size(1_025), "2 KiB");
+        assert_eq!(format_file_size(2 * 1024 * 1024), "2.0 MiB");
     }
 }
