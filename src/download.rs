@@ -168,6 +168,14 @@ impl BatchFiles {
             ));
         }
 
+        for (expected, (index, _)) in ordered_batches.iter().enumerate() {
+            if *index as usize != expected {
+                return Err(CfmpegError::Protocol(format!(
+                    "progressive output batch {expected} is missing (next available index is {index})"
+                )));
+            }
+        }
+
         let paths: Vec<PathBuf> = ordered_batches.into_iter().map(|(_, path)| path).collect();
         concat_progressive_batches(&ffmpeg_binary()?, &paths, target_path, overwrite).await
     }
@@ -470,12 +478,14 @@ async fn concat_progressive_batches(
 mod tests {
     use super::{
         build_download_ranges, download_concurrency, format_output_urls, should_parallel_download,
+        BatchFiles,
     };
     use crate::api::OutputFile;
+    use crate::error::CfmpegError;
+    use crate::parser::Overwrite;
     #[cfg(unix)]
     use {
         super::concat_progressive_batches,
-        crate::parser::Overwrite,
         std::fs,
         std::path::{Path, PathBuf},
     };
@@ -516,6 +526,38 @@ mod tests {
         assert_eq!(download_concurrency(128 * 1024 * 1024), 4);
         assert_eq!(download_concurrency(512 * 1024 * 1024), 6);
         assert_eq!(download_concurrency(2 * 1024 * 1024 * 1024), 8);
+    }
+
+    #[tokio::test]
+    async fn rejects_missing_batches_before_replacing_the_output() {
+        let outputs = tempfile::tempdir().expect("output directory");
+        let target = outputs.path().join("out.mp4");
+        std::fs::write(&target, b"previous").expect("existing output");
+
+        for (indices, missing, next) in [([1, 2], 0, 1), ([0, 2], 1, 2)] {
+            let mut files = BatchFiles::new().expect("batch directory");
+            let scratch = files.directory.path().to_owned();
+            for index in indices {
+                let path = scratch.join(format!("batch_{index:05}.mp4"));
+                std::fs::write(&path, b"batch").expect("downloaded batch");
+                files.downloaded.insert(index, path);
+            }
+
+            let error = files
+                .finish(&target, Overwrite::Allowed)
+                .await
+                .expect_err("missing batch should fail");
+            assert!(
+                matches!(error, CfmpegError::Protocol(message) if message == format!(
+                    "progressive output batch {missing} is missing (next available index is {next})"
+                ))
+            );
+            assert_eq!(
+                std::fs::read(&target).expect("existing output"),
+                b"previous"
+            );
+            assert!(!scratch.exists());
+        }
     }
 
     /// Writes a stand-in ffmpeg that writes `contents` to its last argument
