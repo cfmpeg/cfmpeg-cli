@@ -79,18 +79,6 @@ pub(super) async fn run(ffmpeg_args: &[String], options: EncodeOptions) -> Resul
         Err(error) => return Err(error),
     };
 
-    let health = tokio::select! {
-        health = api.health_check() => health,
-        interrupt = interrupts.next() => return Err(CfmpegError::Interrupted(interrupt)),
-    };
-    if let Err(error) = health {
-        return run_locally_or_fail(ffmpeg_args, fallback, &config, &effective_remote, error).await;
-    }
-    eprintln!(
-        "  {} api reachable; using remote execution",
-        style("->").cyan()
-    );
-
     let http_client = transfer::streaming_client()?;
 
     let job_inputs: Vec<JobInput> = parsed
@@ -126,6 +114,9 @@ pub(super) async fn run(ffmpeg_args: &[String], options: EncodeOptions) -> Resul
 
     let create_job_request = CreateJobRequest {
         ffmpeg_args: parsed.sandbox_args.clone(),
+        auto_prepare: job_inputs
+            .iter()
+            .any(|input| matches!(input.source, InputSource::Local)),
         inputs: job_inputs,
         outputs,
         execution: effective_remote.clone(),
@@ -140,7 +131,7 @@ pub(super) async fn run(ffmpeg_args: &[String], options: EncodeOptions) -> Resul
     // job on the server whose id cfmpeg never learned.
     let job = match api.create_job(&create_job_request).await {
         Ok(job) => job,
-        Err(error) if should_fallback_to_local(&error) => {
+        Err(error) if should_fallback_on_create(&error) => {
             return run_locally_or_fail(ffmpeg_args, fallback, &config, &effective_remote, error)
                 .await;
         }
@@ -258,7 +249,14 @@ async fn run_remote_job(
         })
         .collect();
 
-    match job.ingest.mode {
+    let prepare = async {
+        if !job.prepared {
+            api.prepare_job(&job.job_id).await?;
+        }
+        Ok::<(), CfmpegError>(())
+    };
+
+    let listing = match job.ingest.mode {
         IngestMode::DirectStream => {
             let [input_path] = local_inputs.as_slice() else {
                 return Err(CfmpegError::Protocol(
@@ -272,22 +270,11 @@ async fn run_remote_job(
             );
             eprintln!();
 
-            let monitor = wait_for_job();
-            let upload = stream::stream_input(http_client, &job.ingest, input_path);
-            tokio::pin!(monitor, upload);
-
-            // The job is watched while the input streams. A failed upload ends
-            // the wait, and a job that fails first ends the upload.
-            tokio::select! {
-                uploaded = &mut upload => {
-                    uploaded?;
-                    monitor.await?;
-                }
-                finished = &mut monitor => {
-                    finished?;
-                    upload.await?;
-                }
-            }
+            let (listing, ()) = tokio::try_join!(
+                wait_for_job(),
+                stream::stream_input(http_client, &job.ingest, input_path),
+            )?;
+            listing
         }
         IngestMode::SegmentedUpload => {
             let [input_path] = local_inputs.as_slice() else {
@@ -311,37 +298,51 @@ async fn run_remote_job(
             }
             eprintln!();
 
-            let (_, segment_count) = tokio::try_join!(
-                api.prepare_job(&job.job_id),
-                segmented_upload::upload_segmented_file(
-                    api,
-                    http_client,
-                    input_path,
+            let ingest_then_wait = async {
+                let (_, segment_count) = tokio::try_join!(
+                    prepare,
+                    segmented_upload::upload_segmented_file(
+                        api,
+                        http_client,
+                        input_path,
+                        &job.job_id,
+                        &job.ingest,
+                    ),
+                )?;
+                eprintln!();
+                api.complete_segmented_ingest(
                     &job.job_id,
-                    &job.ingest,
-                ),
-            )?;
-            eprintln!();
-            api.complete_segmented_ingest(&job.job_id, &CompleteIngestRequest { segment_count })
+                    &CompleteIngestRequest { segment_count },
+                )
                 .await?;
 
+                wait_for_job().await
+            };
+
             if use_progressive_batches {
+                let (finished, completion) = tokio::sync::oneshot::channel();
+                let monitor = async {
+                    let listing = ingest_then_wait.await?;
+                    // The downloader may already have returned a transfer error.
+                    let _ = finished.send(listing);
+                    Ok(())
+                };
                 let download = download::download_progressive_batches(
                     api,
                     http_client,
                     &job.job_id,
                     &parsed.outputs[0].path,
-                    job_completed,
+                    completion,
                     parsed.overwrite,
                 );
-                job::wait_with_progressive_download(wait_for_job(), download).await?;
+                job::wait_with_progressive_download(monitor, download).await?;
 
                 eprintln!();
                 local_output::print_completion(&parsed.outputs);
                 return Ok(JobOutcome::Completed);
             }
 
-            wait_for_job().await?;
+            ingest_then_wait.await?
         }
         IngestMode::Durable => {
             if job.uploads.len() < local_inputs.len() {
@@ -393,8 +394,7 @@ async fn run_remote_job(
                     }
                 };
 
-                let (prepare_result, upload_result) =
-                    tokio::join!(api.prepare_job(&job.job_id), upload_all);
+                let (prepare_result, upload_result) = tokio::join!(prepare, upload_all);
 
                 if let Err(error) = prepare_result {
                     eprintln!(
@@ -419,11 +419,14 @@ async fn run_remote_job(
                 Err(error) => return Err(error),
             }
 
-            wait_for_job().await?;
+            wait_for_job().await?
         }
-    }
+    };
 
-    let outputs = api.get_outputs(&job.job_id).await?;
+    let outputs = match listing {
+        Some(listing) => listing,
+        None => api.get_outputs(&job.job_id).await?,
+    };
 
     if no_download {
         eprintln!();
@@ -437,13 +440,28 @@ async fn run_remote_job(
     } else {
         eprintln!();
         eprintln!("  {} downloading outputs", style("->").cyan());
-        download::download_outputs(
-            http_client,
-            &outputs.outputs,
-            &parsed.outputs,
-            parsed.overwrite,
-        )
-        .await?;
+        if outputs.delivery_mode == OutputDeliveryMode::ProgressiveBatches {
+            let [target] = parsed.outputs.as_slice() else {
+                return Err(CfmpegError::Protocol(
+                    "progressive delivery requires exactly one output".into(),
+                ));
+            };
+            download::download_completed_batches(
+                http_client,
+                outputs,
+                &target.path,
+                parsed.overwrite,
+            )
+            .await?;
+        } else {
+            download::download_outputs(
+                http_client,
+                &outputs.outputs,
+                &parsed.outputs,
+                parsed.overwrite,
+            )
+            .await?;
+        }
         eprintln!();
         local_output::print_completion(&parsed.outputs);
     }
@@ -534,6 +552,18 @@ fn remote_wait_timeout_seconds(effective_remote: &RemoteExecutionOptions) -> u64
         .timeout_seconds
         .map(u64::from)
         .unwrap_or(job::DEFAULT_JOB_TIMEOUT_SECS)
+}
+
+fn should_fallback_on_create(error: &CfmpegError) -> bool {
+    matches!(
+        error,
+        CfmpegError::ApiUnreachable(_)
+            | CfmpegError::Http(_)
+            | CfmpegError::Api {
+                status: 500..=599,
+                ..
+            }
+    ) || should_fallback_to_local(error)
 }
 
 fn should_fallback_to_local(error: &CfmpegError) -> bool {

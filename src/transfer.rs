@@ -6,11 +6,14 @@ use std::future::Future;
 use std::path::Path;
 use std::time::Duration;
 
+pub const STREAM_BUFFER_BYTES: usize = 256 * 1024;
+
 const MAX_RETRIES: u32 = 3;
 
 /// Builds a client for streaming transfers without the API's short request deadline.
 pub fn streaming_client() -> Result<Client> {
     Ok(Client::builder()
+        .tcp_nodelay(true)
         .user_agent(concat!("cfmpeg/", env!("CARGO_PKG_VERSION")))
         .build()?)
 }

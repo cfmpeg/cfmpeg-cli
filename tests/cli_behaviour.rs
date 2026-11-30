@@ -24,6 +24,9 @@ struct Scenario {
     create: (u16, &'static str),
     /// The job status every poll reports.
     status: &'static str,
+    bundled_output: Option<&'static str>,
+    #[cfg(unix)]
+    require_overlap: bool,
     /// Status and body of `POST /v1/jobs/job_1/cancel`.
     cancel: (u16, &'static str),
     /// The size the output listing reports for the output file.
@@ -68,6 +71,9 @@ impl Default for Scenario {
         Self {
             create: (200, r#"{"job_id":"job_1","uploads":[]}"#),
             status: "completed",
+            bundled_output: None,
+            #[cfg(unix)]
+            require_overlap: false,
             cancel: (200, r#"{"job_id":"job_1","status":"cancelled"}"#),
             listed_size: ENCODED.len(),
             download: Download::Complete,
@@ -193,7 +199,14 @@ fn serve(stream: TcpStream, scenario: &Scenario, origin: &str, requests: &Mutex<
 
     let job_status = format!(r#"{{"job_id":"job_1","status":"{}"}}"#, scenario.status);
     let response = match (request.as_str(), scenario.delivery) {
-        ("GET /v1/health", _) => json(200, "{}"),
+        ("GET /v1/jobs/job_1?include_output=1", _) => {
+            let mut status: serde_json::Value = serde_json::from_str(&job_status).unwrap();
+            if let Some(output) = scenario.bundled_output {
+                status["output"] =
+                    serde_json::from_str(&output.replace("{origin}", origin)).unwrap();
+            }
+            json(200, &status.to_string())
+        }
         ("POST /v1/jobs", _) => json(
             scenario.create.0,
             &scenario.create.1.replace("{origin}", origin),
@@ -206,6 +219,17 @@ fn serve(stream: TcpStream, scenario: &Scenario, origin: &str, requests: &Mutex<
                 r#"{{"targets":[{{"index":0,"upload_url":"{origin}/segments/0","headers":{{}}}}]}}"#
             ),
         ),
+        #[cfg(unix)]
+        ("PUT /segments/0", _) if scenario.require_overlap => {
+            wait_until("batch download during segmented ingest", || {
+                requests
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|r| r == "GET /files/output_0.mp4")
+            });
+            json(200, "{}")
+        }
         ("PUT /segments/0", _) => json(200, "{}"),
         ("POST /stream", _) => json(scenario.stream, r#"{"error":"stream refused"}"#),
         ("POST /v1/jobs/job_1/start", _) => json(scenario.start.0, scenario.start.1),
@@ -357,6 +381,43 @@ fn downloads_the_output_through_a_temporary_file() {
     assert!(output.status.success(), "{}", stderr(&output));
     assert_eq!(fs::read(&target).expect("read output"), ENCODED);
     assert_eq!(file_names(outputs.path()), vec!["out.mp4"]);
+}
+
+#[test]
+fn prepared_local_job_downloads_the_bundled_output_without_extra_requests() {
+    let api = MockApi::start(Scenario {
+        create: (
+            200,
+            r#"{"job_id":"job_1","prepared":true,"uploads":[{"file_id":1,"filename":"input.mov","upload_url":"{origin}/segments/0","method":"direct","part_size":0,"part_urls":[]}]}"#,
+        ),
+        bundled_output: Some(
+            r#"{"outputs":[{"filename":"output_0.mp4","download_url":"{origin}/files/output_0.mp4","size_bytes":20}]}"#,
+        ),
+        ..Scenario::default()
+    });
+    let (config, outputs) = workspace();
+    let input = config.path().join("input.mov");
+    fs::write(&input, b"local input").unwrap();
+    let target = outputs.path().join("out.mp4");
+    let output = cfmpeg(&api.api_base(), config.path())
+        .arg("-i")
+        .arg(&input)
+        .arg(&target)
+        .output()
+        .unwrap();
+
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert_eq!(fs::read(target).unwrap(), ENCODED);
+    assert_eq!(
+        api.requests(),
+        [
+            "POST /v1/jobs",
+            "PUT /segments/0",
+            "POST /v1/jobs/job_1/start",
+            "GET /v1/jobs/job_1?include_output=1",
+            "GET /files/output_0.mp4",
+        ]
+    );
 }
 
 #[test]
@@ -1015,7 +1076,7 @@ mod unix {
             .spawn()
             .expect("spawn cfmpeg");
 
-        api.wait_for_request("GET /v1/jobs/job_1");
+        api.wait_for_request("GET /v1/jobs/job_1?include_output=1");
         send_signal(&child, signal);
         let output = child.wait_with_output().expect("wait for cfmpeg");
 
@@ -1154,6 +1215,7 @@ mod unix {
                 reconcile_final: true,
             },
             final_batch_count: Some(2),
+            require_overlap: true,
             ..Scenario::default()
         });
         let (config, outputs) = workspace();
@@ -1177,6 +1239,15 @@ mod unix {
         for request in ["PUT /segments/0", "POST /v1/jobs/job_1/ingest/complete"] {
             assert!(api.requests().contains(&request.to_string()), "{request}");
         }
+        let requests = api.requests();
+        let position = |path: &str| requests.iter().position(|r| r == path).unwrap();
+        assert!(
+            position("GET /files/output_0.mp4") < position("POST /v1/jobs/job_1/ingest/complete")
+        );
+        assert!(
+            position("GET /v1/jobs/job_1?include_output=1") < position("GET /v1/jobs/job_1/output")
+        );
+        assert!(requests.iter().any(|r| r == "POST /v1/jobs/job_1/prepare"));
         let batch_requests: Vec<String> = api
             .requests()
             .into_iter()
@@ -1321,7 +1392,7 @@ mod unix {
 
         // One batch has arrived and cfmpeg is waiting for the job and for more.
         api.wait_for_request("GET /files/output_0.mp4");
-        api.wait_for_request("GET /v1/jobs/job_1");
+        api.wait_for_request("GET /v1/jobs/job_1?include_output=1");
         send_signal(&child, "-INT");
         let output = child.wait_with_output().expect("wait for cfmpeg");
 

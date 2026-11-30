@@ -269,7 +269,7 @@ By default cfmpeg does not fall back: when remote execution is unavailable the c
 Allow the fallback with `--allow-fallback`, `allow_fallback = true` in the config file, or `CFMPEG_ALLOW_FALLBACK=1`. cfmpeg then runs local ffmpeg, after a one-line warning that names the reason, when:
 
 - no API key is configured
-- the API health check fails (unreachable or non-2xx)
+- job creation fails with a transport error or an HTTP 5xx response
 - creating or starting the job returns HTTP 402, 404, 405, 501, or 503 (including insufficient balance)
 
 A job that was refused at start is cancelled before the command runs locally. cfmpeg does not fall back once a remote job has started.

@@ -1,6 +1,6 @@
 //! Remote job lifetime, cancellation, and progress reporting.
 
-use crate::api::{ApiClient, JobProgress, JobState, ProgressEvent};
+use crate::api::{ApiClient, JobOutputResponse, JobProgress, JobState, ProgressEvent};
 use crate::error::{CfmpegError, Result};
 use crate::interrupt::Interrupts;
 use console::style;
@@ -117,7 +117,7 @@ pub async fn wait_for_completion(
     http_client: &Client,
     job_id: &str,
     timeout_seconds: u64,
-) -> Result<()> {
+) -> Result<Option<JobOutputResponse>> {
     let progress = ProgressBar::new(100);
     progress.set_style(
         ProgressStyle::with_template("  Encoding {bar:40.yellow/blue} {pos:>3}% {msg}")
@@ -164,7 +164,7 @@ async fn stream_progress(
     progress: &ProgressBar,
     deadline: tokio::time::Instant,
     timeout_seconds: u64,
-) -> Option<Result<()>> {
+) -> Option<Result<Option<JobOutputResponse>>> {
     let request = api.progress_request(http_client, job_id);
     let mut events = EventSource::new(request).ok()?;
 
@@ -180,7 +180,7 @@ async fn stream_progress(
                     update_progress_bar(progress, &event.progress);
 
                     if let Some(result) = terminal_result(&event.status, event.error) {
-                        return Some(result);
+                        return Some(result.map(|()| event.output));
                     }
                 }
             }
@@ -196,7 +196,7 @@ async fn poll_progress(
     progress: &ProgressBar,
     deadline: tokio::time::Instant,
     timeout_seconds: u64,
-) -> Result<()> {
+) -> Result<Option<JobOutputResponse>> {
     let mut transient_errors = 0u8;
     let mut poll_attempt: usize = 0;
 
@@ -209,7 +209,7 @@ async fn poll_progress(
             Duration::from_millis(POLL_BACKOFF_MS[poll_attempt.min(POLL_BACKOFF_MS.len() - 1)]);
         poll_attempt = poll_attempt.saturating_add(1);
 
-        let status = match api.get_job_status(job_id).await {
+        let status = match api.get_job_status_with_output(job_id).await {
             Ok(status) => {
                 transient_errors = 0;
                 status
@@ -234,7 +234,7 @@ async fn poll_progress(
             if result.is_ok() {
                 progress.set_position(100);
             }
-            return result;
+            return result.map(|()| status.output);
         }
 
         if let Some(job_progress) = status.progress.as_ref() {

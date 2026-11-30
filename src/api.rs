@@ -18,6 +18,8 @@ pub struct ApiClient {
 
 #[derive(Debug, Serialize)]
 pub struct CreateJobRequest {
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub auto_prepare: bool,
     pub ffmpeg_args: Vec<String>,
     pub inputs: Vec<JobInput>,
     pub outputs: Vec<String>,
@@ -38,6 +40,8 @@ pub struct JobInput {
 
 #[derive(Debug, Deserialize)]
 pub struct CreateJobResponse {
+    #[serde(default)]
+    pub prepared: bool,
     pub job_id: String,
     #[serde(default)]
     pub uploads: Vec<UploadTarget>,
@@ -252,6 +256,8 @@ where
 
 #[derive(Debug, Deserialize)]
 pub struct JobStatus {
+    #[serde(default)]
+    pub output: Option<JobOutputResponse>,
     pub job_id: String,
     pub status: JobState,
     #[serde(default)]
@@ -385,6 +391,8 @@ fn truncate_error_message(message: &str, max_len: usize) -> String {
 
 #[derive(Debug, Deserialize)]
 pub struct ProgressEvent {
+    #[serde(default)]
+    pub output: Option<JobOutputResponse>,
     #[serde(flatten)]
     pub progress: JobProgress,
     pub status: JobState,
@@ -399,6 +407,7 @@ impl ApiClient {
         let api_key = config.require_api_key()?;
         let base_url = config.api_base();
         let client = Client::builder()
+            .tcp_nodelay(true)
             .user_agent(format!("cfmpeg/{}", env!("CARGO_PKG_VERSION")))
             .timeout(Duration::from_secs(30))
             .build()?;
@@ -480,6 +489,10 @@ impl ApiClient {
         self.get(&format!("/jobs/{job_id}")).await
     }
 
+    pub async fn get_job_status_with_output(&self, job_id: &str) -> Result<JobStatus> {
+        self.get(&format!("/jobs/{job_id}?include_output=1")).await
+    }
+
     /// Authenticates the progress stream on the caller's long-running HTTP client.
     pub fn progress_request(&self, streaming_client: &Client, job_id: &str) -> RequestBuilder {
         self.authenticated_request(
@@ -511,32 +524,6 @@ impl ApiClient {
 
     pub async fn get_usage(&self) -> Result<UsageResponse> {
         self.get("/usage").await
-    }
-
-    pub async fn health_check(&self) -> Result<()> {
-        let response = self
-            .client
-            .get(format!("{}/health", self.base_url))
-            .timeout(Duration::from_secs(5))
-            .send()
-            .await
-            .map_err(|error| {
-                CfmpegError::ApiUnreachable(format!(
-                    "{} ({})",
-                    self.base_url,
-                    describe_http_error(&error)
-                ))
-            })?;
-
-        if response.status().is_success() {
-            Ok(())
-        } else {
-            Err(CfmpegError::ApiUnreachable(format!(
-                "{} (health returned {})",
-                self.base_url,
-                response.status()
-            )))
-        }
     }
 
     async fn get<T: DeserializeOwned>(&self, path: &str) -> Result<T> {
@@ -763,6 +750,32 @@ mod tests {
     }
 
     #[test]
+    fn auto_prepare_is_only_serialized_when_requested() {
+        for auto_prepare in [false, true] {
+            let request = super::CreateJobRequest {
+                auto_prepare,
+                ffmpeg_args: vec![],
+                inputs: vec![],
+                outputs: vec![],
+                execution: Default::default(),
+                output_delivery: None,
+            };
+            let json = serde_json::to_value(request).unwrap();
+            assert_eq!(
+                json.get("auto_prepare")
+                    .and_then(serde_json::Value::as_bool),
+                auto_prepare.then_some(true)
+            );
+        }
+    }
+
+    #[test]
+    fn terminal_progress_event_includes_the_retained_listing() {
+        let event: ProgressEvent = serde_json::from_str(r#"{"status":"completed","output":{"complete":true,"outputs":[{"filename":"out.mp4","download_url":"signed","size_bytes":123}]}}"#).unwrap();
+        assert_eq!(event.output.unwrap().outputs[0].filename, "out.mp4");
+    }
+
+    #[test]
     fn defaults_ingest_mode_to_durable() {
         let response: CreateJobResponse = serde_json::from_str(
             r#"{
@@ -772,6 +785,7 @@ mod tests {
         )
         .expect("create job response should deserialize");
 
+        assert!(!response.prepared);
         assert_eq!(response.ingest.mode, IngestMode::Durable);
     }
 

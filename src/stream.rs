@@ -28,7 +28,10 @@ pub async fn stream_input(client: &Client, ingest: &JobIngest, input_path: &Path
     match stream_strategy {
         StreamStrategy::Passthrough => {
             let file = tokio::fs::File::open(input_path).await?;
-            let body = reqwest::Body::wrap_stream(ReaderStream::new(file));
+            let body = reqwest::Body::wrap_stream(ReaderStream::with_capacity(
+                file,
+                crate::transfer::STREAM_BUFFER_BYTES,
+            ));
 
             handle_stream_response(client, stream_url, claim_url, content_type, body).await
         }
@@ -63,7 +66,10 @@ pub async fn stream_input(client: &Client, ingest: &JobIngest, input_path: &Path
                 Ok::<String, std::io::Error>(output)
             });
 
-            let body = reqwest::Body::wrap_stream(ReaderStream::new(stdout));
+            let body = reqwest::Body::wrap_stream(ReaderStream::with_capacity(
+                stdout,
+                crate::transfer::STREAM_BUFFER_BYTES,
+            ));
             let response =
                 handle_stream_response(client, stream_url, claim_url, content_type, body).await;
 

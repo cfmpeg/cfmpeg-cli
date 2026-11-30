@@ -64,7 +64,10 @@ async fn direct_upload(
 ) -> Result<()> {
     let data_len = tokio::fs::metadata(file_path).await?.len();
     let file = tokio::fs::File::open(file_path).await?;
-    let body = reqwest::Body::wrap_stream(ReaderStream::new(file));
+    let body = reqwest::Body::wrap_stream(ReaderStream::with_capacity(
+        file,
+        crate::transfer::STREAM_BUFFER_BYTES,
+    ));
 
     let response = signed_put(
         client,

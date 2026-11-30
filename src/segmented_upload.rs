@@ -325,7 +325,10 @@ async fn upload_segment_file(
         let input = tokio::fs::File::open(file_path)
             .await
             .map_err(|error| upload_error(error.to_string()))?;
-        let body = reqwest::Body::wrap_stream(ReaderStream::new(input));
+        let body = reqwest::Body::wrap_stream(ReaderStream::with_capacity(
+            input,
+            crate::transfer::STREAM_BUFFER_BYTES,
+        ));
 
         let response = signed_put(client, &target.upload_url, &target.headers, "video/mp4")
             .header(CONTENT_LENGTH, file_size.to_string())

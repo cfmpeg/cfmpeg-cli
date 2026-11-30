@@ -8,12 +8,12 @@ use futures::{stream, StreamExt};
 use indicatif::ProgressBar;
 use reqwest::header::CONTENT_RANGE;
 use reqwest::Client;
-use std::cell::Cell;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use tokio::io::{AsyncSeekExt, AsyncWriteExt, BufWriter};
 use tokio::process::Command;
+use tokio::sync::oneshot;
 
 const PARALLEL_DOWNLOAD_THRESHOLD_BYTES: u64 = 128 * 1024 * 1024;
 const PARALLEL_DOWNLOAD_CHUNK_SIZE_BYTES: u64 = 16 * 1024 * 1024;
@@ -87,26 +87,26 @@ pub fn print_output_urls(remote_outputs: &[OutputFile]) {
     }
 }
 
-/// Polls batches until completion is observed through the listing or the job monitor.
+/// Downloads available batches during ingest, then reconciles the terminal listing.
 pub async fn download_progressive_batches(
     api: &ApiClient,
     client: &Client,
     job_id: &str,
     target_path: &Path,
-    job_completed: &Cell<bool>,
+    mut completion: oneshot::Receiver<Option<JobOutputResponse>>,
     overwrite: Overwrite,
 ) -> Result<()> {
     let mut files = BatchFiles::new()?;
     let mut idle_polls: usize = 0;
 
-    loop {
+    let listing = loop {
         let response = api.get_output_batches(job_id).await?;
         let complete = response.complete;
         let downloaded_before = files.downloaded.len();
         files.download_listing(client, response).await?;
 
-        if job_completed.get() || complete {
-            break;
+        if complete {
+            break completion.await;
         }
 
         if files.downloaded.len() > downloaded_before {
@@ -116,16 +116,18 @@ pub async fn download_progressive_batches(
             [idle_polls.min(PROGRESSIVE_BATCH_POLL_BACKOFF_MS.len() - 1)];
         idle_polls = idle_polls.saturating_add(1);
 
-        tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
+        tokio::select! {
+            listing = &mut completion => break listing,
+            _ = tokio::time::sleep(std::time::Duration::from_millis(delay_ms)) => {}
+        }
     }
-
+    .map_err(|_| CfmpegError::Protocol("job monitor stopped before completion".into()))?;
+    let listing = match listing {
+        Some(listing) => listing,
+        None => api.get_outputs(job_id).await?,
+    };
     files
-        .download_and_finish(
-            client,
-            api.get_outputs(job_id).await?,
-            target_path,
-            overwrite,
-        )
+        .download_and_finish(client, listing, target_path, overwrite)
         .await
 }
 
