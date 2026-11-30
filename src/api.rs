@@ -302,6 +302,7 @@ pub struct JobOutputResponse {
     pub outputs: Vec<OutputFile>,
     #[serde(default)]
     pub batches: Vec<OutputBatch>,
+    pub final_batch_count: Option<u32>,
 }
 
 #[derive(Debug, Deserialize, Clone)]

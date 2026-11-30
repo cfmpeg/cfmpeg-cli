@@ -89,9 +89,13 @@ pub async fn download_progressive_batches(
     }
 
     files
-        .download_listing(client, api.get_outputs(job_id).await?)
-        .await?;
-    files.finish(target_path, overwrite).await
+        .download_and_finish(
+            client,
+            api.get_outputs(job_id).await?,
+            target_path,
+            overwrite,
+        )
+        .await
 }
 
 /// Downloads and joins the batches from a completed job's final listing.
@@ -101,9 +105,9 @@ pub async fn download_completed_batches(
     target_path: &Path,
     overwrite: Overwrite,
 ) -> Result<()> {
-    let mut files = BatchFiles::new()?;
-    files.download_listing(client, listing).await?;
-    files.finish(target_path, overwrite).await
+    BatchFiles::new()?
+        .download_and_finish(client, listing, target_path, overwrite)
+        .await
 }
 
 struct BatchFiles {
@@ -158,7 +162,24 @@ impl BatchFiles {
         Ok(())
     }
 
-    async fn finish(self, target_path: &Path, overwrite: Overwrite) -> Result<()> {
+    async fn download_and_finish(
+        mut self,
+        client: &Client,
+        listing: JobOutputResponse,
+        target_path: &Path,
+        overwrite: Overwrite,
+    ) -> Result<()> {
+        let final_batch_count = listing.final_batch_count;
+        self.download_listing(client, listing).await?;
+        self.finish(target_path, overwrite, final_batch_count).await
+    }
+
+    async fn finish(
+        self,
+        target_path: &Path,
+        overwrite: Overwrite,
+        final_batch_count: Option<u32>,
+    ) -> Result<()> {
         let mut ordered_batches: Vec<(u32, PathBuf)> = self.downloaded.into_iter().collect();
         ordered_batches.sort_by_key(|(index, _)| *index);
 
@@ -172,6 +193,15 @@ impl BatchFiles {
             if *index as usize != expected {
                 return Err(CfmpegError::Protocol(format!(
                     "progressive output batch {expected} is missing (next available index is {index})"
+                )));
+            }
+        }
+
+        if let Some(expected) = final_batch_count {
+            let received = ordered_batches.len();
+            if received != expected as usize {
+                return Err(CfmpegError::Protocol(format!(
+                    "received {received} progressive output batches, expected {expected}"
                 )));
             }
         }
@@ -544,7 +574,7 @@ mod tests {
             }
 
             let error = files
-                .finish(&target, Overwrite::Allowed)
+                .finish(&target, Overwrite::Allowed, None)
                 .await
                 .expect_err("missing batch should fail");
             assert!(

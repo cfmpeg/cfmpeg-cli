@@ -30,6 +30,8 @@ struct Scenario {
     listed_size: usize,
     download: Download,
     delivery: Delivery,
+    #[cfg(unix)]
+    final_batch_count: Option<u32>,
     /// Status of `POST /stream`, the direct stream upload.
     stream: u16,
     /// Status and body of `POST /v1/jobs/job_1/start`.
@@ -70,6 +72,8 @@ impl Default for Scenario {
             listed_size: ENCODED.len(),
             download: Download::Complete,
             delivery: Delivery::Final,
+            #[cfg(unix)]
+            final_batch_count: None,
             stream: 200,
             start: (200, r#"{"job_id":"job_1","status":"queued"}"#),
             outputs_expired: false,
@@ -235,10 +239,15 @@ fn serve(stream: TcpStream, scenario: &Scenario, origin: &str, requests: &Mutex<
             if reconcile_final && request == "GET /v1/jobs/job_1/output" {
                 batches.push(batch(0, 1));
             }
+            let final_count = scenario
+                .final_batch_count
+                .filter(|_| request == "GET /v1/jobs/job_1/output")
+                .map(|count| format!(r#","final_batch_count":{count}"#))
+                .unwrap_or_default();
             json(
                 200,
                 &format!(
-                    r#"{{"delivery_mode":"progressive_batches","complete":{complete},"outputs":[],"batches":[{}]}}"#,
+                    r#"{{"delivery_mode":"progressive_batches","complete":{complete},"outputs":[],"batches":[{}]{final_count}}}"#,
                     batches.join(",")
                 ),
             )
@@ -1144,6 +1153,7 @@ mod unix {
                 complete: true,
                 reconcile_final: true,
             },
+            final_batch_count: Some(2),
             ..Scenario::default()
         });
         let (config, outputs) = workspace();
@@ -1224,6 +1234,33 @@ mod unix {
             b"joined output"
         );
         assert_eq!(file_names(outputs.path()), vec!["output_0.mp4"]);
+        assert!(file_names(scratch.path()).is_empty());
+    }
+
+    #[test]
+    fn download_rejects_a_missing_final_batch() {
+        let api = MockApi::start(Scenario {
+            delivery: Delivery::Batches {
+                complete: true,
+                reconcile_final: false,
+            },
+            final_batch_count: Some(2),
+            ..Scenario::default()
+        });
+        let (config, outputs) = workspace();
+        let scratch = tempfile::tempdir().expect("scratch dir");
+
+        let output = cfmpeg(&api.api_base(), config.path())
+            .env("CFMPEG_FFMPEG_BINARY", fake_helper_ffmpeg(config.path()))
+            .env("TMPDIR", scratch.path())
+            .args(["download", "job_1"])
+            .current_dir(outputs.path())
+            .output()
+            .expect("run cfmpeg");
+
+        assert_eq!(output.status.code(), Some(1));
+        assert!(stderr(&output).contains("received 1 progressive output batches, expected 2"));
+        assert!(file_names(outputs.path()).is_empty());
         assert!(file_names(scratch.path()).is_empty());
     }
 
