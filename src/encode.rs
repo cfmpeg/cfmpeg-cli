@@ -10,7 +10,7 @@ use crate::error::{CfmpegError, Result};
 use crate::interrupt::Interrupts;
 use crate::parser::{self, Input, ParsedCommand};
 use crate::remote::RemoteExecutionOptions;
-use crate::{download, fallback, job, local_output, stream, transfer, upload};
+use crate::{download, fallback, job, local_output, segmented_upload, stream, transfer, upload};
 use console::style;
 use reqwest::Client;
 use std::cell::Cell;
@@ -311,7 +311,7 @@ async fn run_remote_job(
             eprintln!();
 
             api.prepare_job(&job.job_id).await?;
-            let segment_count = upload::upload_segmented_file(
+            let segment_count = segmented_upload::upload_segmented_file(
                 api,
                 http_client,
                 input_path,

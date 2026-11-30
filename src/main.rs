@@ -16,6 +16,7 @@ mod media_tools;
 mod output_support;
 mod parser;
 mod remote;
+mod segmented_upload;
 mod stream;
 mod transfer;
 mod upload;
