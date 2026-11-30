@@ -44,7 +44,10 @@ enum Delivery {
     Final,
     /// Progressive batches; `complete` is what the batch listing reports.
     #[cfg(unix)]
-    Batches { complete: bool },
+    Batches {
+        complete: bool,
+        reconcile_final: bool,
+    },
 }
 
 #[derive(Clone, Copy)]
@@ -216,15 +219,38 @@ fn serve(stream: TcpStream, scenario: &Scenario, origin: &str, requests: &Mutex<
         ),
         #[cfg(unix)]
         (
-            "GET /v1/jobs/job_1/output" | "GET /v1/jobs/job_1/output-batches",
-            Delivery::Batches { complete },
-        ) => json(
-            200,
-            &format!(
-                r#"{{"delivery_mode":"progressive_batches","complete":{complete},"outputs":[],"batches":[{{"index":0,"filename":"output_0.batch_00000.mp4","download_url":"{origin}/files/output_0.mp4","size_bytes":{}}}]}}"#,
-                scenario.listed_size
-            ),
-        ),
+            request @ ("GET /v1/jobs/job_1/output" | "GET /v1/jobs/job_1/output-batches"),
+            Delivery::Batches {
+                complete,
+                reconcile_final,
+            },
+        ) => {
+            let batch = |index: u32, file_index: u32| {
+                format!(
+                    r#"{{"index":{index},"filename":"output_0.batch_{index:05}.mp4","download_url":"{origin}/files/output_{file_index}.mp4","size_bytes":{}}}"#,
+                    scenario.listed_size
+                )
+            };
+            let mut batches = vec![batch(u32::from(reconcile_final), 0)];
+            if reconcile_final && request == "GET /v1/jobs/job_1/output" {
+                batches.push(batch(0, 1));
+            }
+            json(
+                200,
+                &format!(
+                    r#"{{"delivery_mode":"progressive_batches","complete":{complete},"outputs":[],"batches":[{}]}}"#,
+                    batches.join(",")
+                ),
+            )
+        }
+        #[cfg(unix)]
+        (
+            "GET /files/output_1.mp4",
+            Delivery::Batches {
+                reconcile_final: true,
+                ..
+            },
+        ) => file(ENCODED.len(), ENCODED),
         ("GET /files/output_0.mp4", _) => match scenario.download {
             Download::Complete => file(ENCODED.len(), ENCODED),
             Download::Truncated => file(4096, b"partial"),
@@ -1090,7 +1116,17 @@ mod unix {
                 "for last; do :; done\n",
                 "case \" $* \" in\n",
                 "*\" -f segment \"*) printf 'segment bytes' > \"${last%\\%06d.mp4}000000.mp4\" ;;\n",
-                "*) printf 'joined output' > \"$last\" ;;\n",
+                "*) while [ \"$#\" -gt 1 ] && [ \"$1\" != -i ]; do shift; done\n",
+                "   n=0\n",
+                "   while IFS= read -r line; do\n",
+                "       batch=${line#*\\'}\n",
+                "       batch=${batch%\\'}\n",
+                "       test -s \"$batch\" || exit 1\n",
+                "       test \"${batch##*/}\" = \"$(printf 'batch_%05d.mp4' \"$n\")\" || exit 1\n",
+                "       n=$((n+1))\n",
+                "   done < \"$2\"\n",
+                "   test \"$n\" -eq \"${CFMPEG_TEST_EXPECT_BATCH_COUNT:-1}\" || exit 1\n",
+                "   printf 'joined output' > \"$last\" ;;\n",
                 "esac\n",
             ),
         )
@@ -1104,7 +1140,10 @@ mod unix {
     fn segmented_job_joins_progressive_batches_into_the_output() {
         let api = MockApi::start(Scenario {
             create: (200, SEGMENTED_JOB),
-            delivery: Delivery::Batches { complete: true },
+            delivery: Delivery::Batches {
+                complete: true,
+                reconcile_final: true,
+            },
             ..Scenario::default()
         });
         let (config, outputs) = workspace();
@@ -1116,6 +1155,7 @@ mod unix {
 
         let output = cfmpeg(&api.api_base(), config.path())
             .env("CFMPEG_FFMPEG_BINARY", fake_helper_ffmpeg(config.path()))
+            .env("CFMPEG_TEST_EXPECT_BATCH_COUNT", "2")
             .env("TMPDIR", scratch.path())
             .arg("-i")
             .arg(&input)
@@ -1127,6 +1167,23 @@ mod unix {
         for request in ["PUT /segments/0", "POST /v1/jobs/job_1/ingest/complete"] {
             assert!(api.requests().contains(&request.to_string()), "{request}");
         }
+        let batch_requests: Vec<String> = api
+            .requests()
+            .into_iter()
+            .filter(|request| {
+                request.starts_with("GET /v1/jobs/job_1/output")
+                    || request.starts_with("GET /files/")
+            })
+            .collect();
+        assert_eq!(
+            batch_requests,
+            [
+                "GET /v1/jobs/job_1/output-batches",
+                "GET /files/output_0.mp4",
+                "GET /v1/jobs/job_1/output",
+                "GET /files/output_1.mp4",
+            ]
+        );
         assert_eq!(fs::read(&target).expect("read output"), b"joined output");
         assert_eq!(file_names(outputs.path()), vec!["out.mp4"]);
         assert!(file_names(scratch.path()).is_empty());
@@ -1135,7 +1192,10 @@ mod unix {
     #[test]
     fn download_joins_the_batches_of_a_finished_job_again() {
         let api = MockApi::start(Scenario {
-            delivery: Delivery::Batches { complete: true },
+            delivery: Delivery::Batches {
+                complete: true,
+                reconcile_final: false,
+            },
             ..Scenario::default()
         });
         let (config, outputs) = workspace();
@@ -1150,6 +1210,14 @@ mod unix {
             .expect("run cfmpeg");
 
         assert!(output.status.success(), "{}", stderr(&output));
+        assert_eq!(
+            api.requests(),
+            [
+                "GET /v1/jobs/job_1",
+                "GET /v1/jobs/job_1/output",
+                "GET /files/output_0.mp4",
+            ]
+        );
         // `output_0.batch_00000.mp4` is a part of `output_0.mp4`.
         assert_eq!(
             fs::read(outputs.path().join("output_0.mp4")).expect("read output"),
@@ -1194,7 +1262,10 @@ mod unix {
         let api = MockApi::start(Scenario {
             create: (200, SEGMENTED_JOB),
             status: "processing",
-            delivery: Delivery::Batches { complete: false },
+            delivery: Delivery::Batches {
+                complete: false,
+                reconcile_final: false,
+            },
             ..Scenario::default()
         });
         let (config, outputs) = workspace();

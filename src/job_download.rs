@@ -9,7 +9,6 @@ use crate::local_output;
 use crate::parser::{Output, Overwrite};
 use reqwest::Client;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::AtomicBool;
 
 /// Downloads the outputs of the completed job `job_id` and returns where they
 /// were written.
@@ -139,17 +138,8 @@ pub async fn run(job_id: &str, paths: &[PathBuf], overwrite: Overwrite) -> Resul
     let mut interrupts = Interrupts::listen()?;
     let transfer = async {
         if batched {
-            // The job has finished, so the batch listing is final already.
-            let finished = AtomicBool::new(true);
-            download::download_progressive_batches(
-                &api,
-                &http_client,
-                job_id,
-                &outputs[0].path,
-                &finished,
-                overwrite,
-            )
-            .await
+            download::download_completed_batches(&http_client, listing, &outputs[0].path, overwrite)
+                .await
         } else {
             download::download_outputs(&http_client, &listing.outputs, &outputs, overwrite).await
         }

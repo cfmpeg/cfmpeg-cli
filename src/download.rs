@@ -1,4 +1,4 @@
-use crate::api::{ApiClient, OutputBatch, OutputDeliveryMode, OutputFile};
+use crate::api::{ApiClient, JobOutputResponse, OutputDeliveryMode, OutputFile};
 use crate::error::{CfmpegError, Result};
 use crate::local_output::PartialOutput;
 use crate::media_tools::ffmpeg_binary;
@@ -65,6 +65,7 @@ pub fn print_output_urls(remote_outputs: &[OutputFile]) {
     }
 }
 
+/// Polls a running job's batches, then reconciles against its final listing.
 pub async fn download_progressive_batches(
     api: &ApiClient,
     client: &Client,
@@ -73,89 +74,103 @@ pub async fn download_progressive_batches(
     stop: &AtomicBool,
     overwrite: Overwrite,
 ) -> Result<()> {
-    let temp_dir = tempfile::Builder::new()
-        .prefix("cfmpeg-output-batches-")
-        .tempdir()?;
-
-    let mut downloaded: HashMap<u32, PathBuf> = HashMap::new();
+    let mut files = BatchFiles::new()?;
 
     loop {
         let response = api.get_output_batches(job_id).await?;
+        let complete = response.complete;
+        files.download_listing(client, response).await?;
 
-        if response.delivery_mode != OutputDeliveryMode::ProgressiveBatches {
-            return Err(CfmpegError::Protocol(
-                "job does not expose progressive batch outputs".to_string(),
-            ));
-        }
-
-        download_missing_batches(client, temp_dir.path(), &mut downloaded, response.batches)
-            .await?;
-
-        if stop.load(Ordering::Relaxed) || response.complete {
+        if stop.load(Ordering::Relaxed) || complete {
             break;
         }
 
         tokio::time::sleep(PROGRESSIVE_BATCH_POLL_INTERVAL).await;
     }
 
-    let response = api.get_outputs(job_id).await?;
-
-    if response.delivery_mode != OutputDeliveryMode::ProgressiveBatches {
-        return Err(CfmpegError::Protocol(
-            "job does not expose progressive batch outputs".to_string(),
-        ));
-    }
-
-    download_missing_batches(client, temp_dir.path(), &mut downloaded, response.batches).await?;
-
-    let mut ordered_batches: Vec<(u32, PathBuf)> = downloaded.into_iter().collect();
-    ordered_batches.sort_by_key(|(index, _)| *index);
-
-    if ordered_batches.is_empty() {
-        return Err(CfmpegError::Protocol(
-            "job completed without any progressive output batches".to_string(),
-        ));
-    }
-
-    concat_progressive_batches(
-        &ffmpeg_binary()?,
-        &ordered_batches
-            .iter()
-            .map(|(_, path)| path.clone())
-            .collect::<Vec<_>>(),
-        target_path,
-        overwrite,
-    )
-    .await
+    files
+        .download_listing(client, api.get_outputs(job_id).await?)
+        .await?;
+    files.finish(target_path, overwrite).await
 }
 
-async fn download_missing_batches(
+/// Downloads and joins the batches from a completed job's final listing.
+pub async fn download_completed_batches(
     client: &Client,
-    temp_dir: &Path,
-    downloaded: &mut HashMap<u32, PathBuf>,
-    batches: Vec<OutputBatch>,
+    listing: JobOutputResponse,
+    target_path: &Path,
+    overwrite: Overwrite,
 ) -> Result<()> {
-    for batch in batches {
-        if downloaded.contains_key(&batch.index) {
-            continue;
-        }
+    let mut files = BatchFiles::new()?;
+    files.download_listing(client, listing).await?;
+    files.finish(target_path, overwrite).await
+}
 
-        let batch_path = temp_dir.join(format!("batch_{:05}.mp4", batch.index));
-        download_file(
-            client,
-            &OutputFile {
-                filename: batch.filename,
-                download_url: batch.download_url,
-                size_bytes: batch.size_bytes,
-            },
-            &batch_path,
-            Overwrite::Allowed,
-        )
-        .await?;
-        downloaded.insert(batch.index, batch_path);
+struct BatchFiles {
+    directory: tempfile::TempDir,
+    downloaded: HashMap<u32, PathBuf>,
+}
+
+impl BatchFiles {
+    fn new() -> Result<Self> {
+        Ok(Self {
+            directory: tempfile::Builder::new()
+                .prefix("cfmpeg-output-batches-")
+                .tempdir()?,
+            downloaded: HashMap::new(),
+        })
     }
 
-    Ok(())
+    async fn download_listing(
+        &mut self,
+        client: &Client,
+        listing: JobOutputResponse,
+    ) -> Result<()> {
+        if listing.delivery_mode != OutputDeliveryMode::ProgressiveBatches {
+            return Err(CfmpegError::Protocol(
+                "job does not expose progressive batch outputs".to_string(),
+            ));
+        }
+
+        for batch in listing.batches {
+            if self.downloaded.contains_key(&batch.index) {
+                continue;
+            }
+
+            let batch_path = self
+                .directory
+                .path()
+                .join(format!("batch_{:05}.mp4", batch.index));
+            download_file(
+                client,
+                &OutputFile {
+                    filename: batch.filename,
+                    download_url: batch.download_url,
+                    size_bytes: batch.size_bytes,
+                },
+                &batch_path,
+                Overwrite::Allowed,
+            )
+            .await?;
+            self.downloaded.insert(batch.index, batch_path);
+        }
+
+        Ok(())
+    }
+
+    async fn finish(self, target_path: &Path, overwrite: Overwrite) -> Result<()> {
+        let mut ordered_batches: Vec<(u32, PathBuf)> = self.downloaded.into_iter().collect();
+        ordered_batches.sort_by_key(|(index, _)| *index);
+
+        if ordered_batches.is_empty() {
+            return Err(CfmpegError::Protocol(
+                "job completed without any progressive output batches".to_string(),
+            ));
+        }
+
+        let paths: Vec<PathBuf> = ordered_batches.into_iter().map(|(_, path)| path).collect();
+        concat_progressive_batches(&ffmpeg_binary()?, &paths, target_path, overwrite).await
+    }
 }
 
 /// Downloads into a temporary file next to `target_path` and renames it into
