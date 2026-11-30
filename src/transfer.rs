@@ -1,10 +1,18 @@
 use crate::error::Result;
 use indicatif::{ProgressBar, ProgressStyle};
+use reqwest::Client;
 use std::future::Future;
 use std::path::Path;
 use std::time::Duration;
 
 const MAX_RETRIES: u32 = 3;
+
+/// Builds a client for streaming transfers without the API's short request deadline.
+pub fn streaming_client() -> Result<Client> {
+    Ok(Client::builder()
+        .user_agent(concat!("cfmpeg/", env!("CARGO_PKG_VERSION")))
+        .build()?)
+}
 
 pub async fn retry_with_backoff<T, F, Fut>(mut attempt: F) -> Result<T>
 where

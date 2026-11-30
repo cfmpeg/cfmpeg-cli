@@ -7,7 +7,7 @@ use crate::error::{CfmpegError, Result};
 use crate::interrupt::Interrupts;
 use crate::local_output;
 use crate::parser::{Output, Overwrite};
-use reqwest::Client;
+use crate::transfer::streaming_client;
 use std::path::{Path, PathBuf};
 
 /// Downloads the outputs of the completed job `job_id` and returns where they
@@ -130,9 +130,7 @@ pub async fn run(job_id: &str, paths: &[PathBuf], overwrite: Overwrite) -> Resul
         .collect::<Result<Vec<_>>>()?;
     local_output::preflight(&[], &outputs, overwrite)?;
 
-    let http_client = Client::builder()
-        .user_agent(format!("cfmpeg/{}", env!("CARGO_PKG_VERSION")))
-        .build()?;
+    let http_client = streaming_client()?;
     // Listening makes an interrupt drop the download, which removes the
     // partial file, instead of ending the process with it in place.
     let mut interrupts = Interrupts::listen()?;

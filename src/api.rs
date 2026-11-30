@@ -2,7 +2,7 @@ use crate::config::Config;
 use crate::error::{describe_http_error, CfmpegError, Result};
 use crate::remote::RemoteExecutionOptions;
 use reqwest::header::CONTENT_TYPE;
-use reqwest::{Client, RequestBuilder, Response, Url};
+use reqwest::{Client, Method, RequestBuilder, Response, Url};
 use serde::de::{self, DeserializeOwned, MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -479,8 +479,13 @@ impl ApiClient {
         self.get(&format!("/jobs/{job_id}")).await
     }
 
-    pub fn stream_url(&self, job_id: &str) -> String {
-        format!("{}/jobs/{job_id}/stream", self.base_url)
+    /// Authenticates the progress stream on the caller's long-running HTTP client.
+    pub fn progress_request(&self, streaming_client: &Client, job_id: &str) -> RequestBuilder {
+        self.authenticated_request(
+            streaming_client,
+            Method::GET,
+            &format!("/jobs/{job_id}/stream"),
+        )
     }
 
     pub fn should_stream_progress(&self) -> bool {
@@ -493,10 +498,6 @@ impl ApiClient {
         };
 
         !matches!(host, "127.0.0.1" | "localhost" | "::1")
-    }
-
-    pub fn api_key(&self) -> &str {
-        &self.api_key
     }
 
     pub async fn get_outputs(&self, job_id: &str) -> Result<JobOutputResponse> {
@@ -539,13 +540,17 @@ impl ApiClient {
 
     async fn get<T: DeserializeOwned>(&self, path: &str) -> Result<T> {
         let response = self
-            .client
-            .get(format!("{}{path}", self.base_url))
-            .bearer_auth(&self.api_key)
+            .authenticated_request(&self.client, Method::GET, path)
             .send()
             .await?;
 
         handle_response(response).await
+    }
+
+    fn authenticated_request(&self, client: &Client, method: Method, path: &str) -> RequestBuilder {
+        client
+            .request(method, format!("{}{path}", self.base_url))
+            .bearer_auth(&self.api_key)
     }
 
     async fn post<T: DeserializeOwned, B: Serialize>(
@@ -559,10 +564,7 @@ impl ApiClient {
     }
 
     fn post_request<B: Serialize>(&self, path: &str, body: Option<&B>) -> RequestBuilder {
-        let request = self
-            .client
-            .post(format!("{}{path}", self.base_url))
-            .bearer_auth(&self.api_key);
+        let request = self.authenticated_request(&self.client, Method::POST, path);
 
         match body {
             Some(body) => request.json(body),
@@ -607,6 +609,37 @@ mod tests {
         JobOutputResponse, JobState, JobStatus, OutputDeliveryMode, ProgressEvent, StartJobRequest,
         StreamStrategy, UploadMethod, UploadTarget, UsageResponse,
     };
+
+    #[test]
+    fn authenticates_the_progress_request_without_authenticating_signed_transfers() {
+        let api = ApiClient {
+            client: reqwest::Client::new(),
+            base_url: "https://api.example.test/v1".to_string(),
+            api_key: "cfm_testing".to_string(),
+        };
+        let streaming_client = crate::transfer::streaming_client().expect("stream client");
+        let progress = api
+            .progress_request(&streaming_client, "job_123")
+            .build()
+            .expect("progress request");
+        let transfer = streaming_client
+            .get("https://storage.example.test/output?signature=fixture")
+            .build()
+            .expect("transfer request");
+
+        assert_eq!(progress.method(), reqwest::Method::GET);
+        assert_eq!(
+            progress.url().as_str(),
+            "https://api.example.test/v1/jobs/job_123/stream"
+        );
+        assert_eq!(
+            progress.headers()[reqwest::header::AUTHORIZATION],
+            "Bearer cfm_testing"
+        );
+        assert!(!transfer
+            .headers()
+            .contains_key(reqwest::header::AUTHORIZATION));
+    }
 
     #[test]
     fn deserializes_queued_job_status() {

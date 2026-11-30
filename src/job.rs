@@ -165,9 +165,7 @@ async fn stream_progress(
     deadline: tokio::time::Instant,
     timeout_seconds: u64,
 ) -> Option<Result<()>> {
-    let request = http_client
-        .get(api.stream_url(job_id))
-        .bearer_auth(api.api_key());
+    let request = api.progress_request(http_client, job_id);
     let mut events = EventSource::new(request).ok()?;
 
     loop {

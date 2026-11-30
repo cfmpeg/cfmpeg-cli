@@ -90,9 +90,7 @@ pub(super) async fn run(ffmpeg_args: &[String], options: EncodeOptions) -> Resul
         style("->").cyan()
     );
 
-    let http_client = Client::builder()
-        .user_agent(format!("cfmpeg/{}", env!("CARGO_PKG_VERSION")))
-        .build()?;
+    let http_client = transfer::streaming_client()?;
 
     let job_inputs: Vec<JobInput> = parsed
         .inputs
