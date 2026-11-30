@@ -323,14 +323,14 @@ async fn run_encode(ffmpeg_args: &[String], options: EncodeOptions) -> Result<i3
         &job_completed,
     );
     let outcome =
-        interrupt::run_remote_work(&api, &job.job_id, &mut interrupts, &job_completed, work).await;
+        job::run_remote_work(&api, &job.job_id, &mut interrupts, &job_completed, work).await;
 
     match outcome {
         Ok(JobOutcome::Completed) => Ok(0),
         Ok(JobOutcome::StartRefused(error)) => {
             // The job was created but never started; cancelling it makes sure
             // that nothing stays behind.
-            interrupt::cancel_remote_job(&api, &job.job_id, &mut interrupts).await;
+            job::cancel_remote_job(&api, &job.job_id, &mut interrupts).await;
 
             run_locally_or_fail(ffmpeg_args, fallback, &config, &effective_remote, error).await
         }
