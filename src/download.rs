@@ -484,6 +484,7 @@ async fn download_range(
         .await?;
     file.seek(std::io::SeekFrom::Start(start)).await?;
     file.write_all(&bytes).await?;
+    file.flush().await?;
 
     Ok(expected_size)
 }
@@ -561,12 +562,16 @@ async fn concat_progressive_batches(
 #[cfg(test)]
 mod tests {
     use super::{
-        build_download_ranges, download_concurrency, format_output_urls, should_parallel_download,
-        BatchFiles,
+        build_download_ranges, download_concurrency, download_range, format_output_urls,
+        should_parallel_download, BatchFiles,
     };
     use crate::api::OutputFile;
     use crate::error::CfmpegError;
     use crate::parser::Overwrite;
+    use reqwest::Client;
+    use std::sync::Arc;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
     #[cfg(unix)]
     use {
         super::concat_progressive_batches,
@@ -610,6 +615,106 @@ mod tests {
         assert_eq!(download_concurrency(128 * 1024 * 1024), 4);
         assert_eq!(download_concurrency(512 * 1024 * 1024), 6);
         assert_eq!(download_concurrency(2 * 1024 * 1024 * 1024), 8);
+    }
+
+    #[tokio::test]
+    async fn download_range_flushes_all_bytes_before_returning() {
+        // Larger than Tokio's 2 MiB internal fs::File write buffer per range
+        // so write_all leaves an in-flight blocking write unless flush() is awaited.
+        let total_size = 5 * 1024 * 1024;
+        let payload = Arc::new(
+            (0..total_size)
+                .map(|index| ((index % 251) + 1) as u8)
+                .collect::<Vec<_>>(),
+        );
+
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind loopback");
+        let addr = listener.local_addr().expect("local addr");
+
+        let server_payload = Arc::clone(&payload);
+        let server = tokio::spawn(async move {
+            for _ in 0..2 {
+                let (mut socket, _) = listener.accept().await.expect("accept");
+                let data = Arc::clone(&server_payload);
+                tokio::spawn(async move {
+                    let mut request = Vec::new();
+                    let mut buf = [0u8; 1024];
+                    loop {
+                        let read = socket.read(&mut buf).await.expect("read request");
+                        assert!(read > 0, "unexpected EOF before headers");
+                        request.extend_from_slice(&buf[..read]);
+                        if request.windows(4).any(|window| window == b"\r\n\r\n") {
+                            break;
+                        }
+                    }
+
+                    let header_text = String::from_utf8_lossy(&request);
+                    let range_value = header_text
+                        .lines()
+                        .find_map(|line| {
+                            let (name, value) = line.split_once(':')?;
+                            name.eq_ignore_ascii_case("range").then(|| value.trim())
+                        })
+                        .expect("range header");
+                    let (start, end) = range_value
+                        .strip_prefix("bytes=")
+                        .and_then(|spec| spec.split_once('-'))
+                        .expect("byte range");
+                    let start: usize = start.parse().expect("range start");
+                    let end: usize = end.parse().expect("range end");
+                    let slice = &data[start..=end];
+
+                    let headers = format!(
+                        "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {start}-{end}/{}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        data.len(),
+                        slice.len(),
+                    );
+                    socket
+                        .write_all(headers.as_bytes())
+                        .await
+                        .expect("write headers");
+                    socket.write_all(slice).await.expect("write body");
+                    socket.shutdown().await.expect("shutdown");
+                });
+            }
+        });
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let target = dir.path().join("output.mp4");
+        let file = tokio::fs::File::create(&target).await.expect("create");
+        file.set_len(total_size as u64).await.expect("set_len");
+        drop(file);
+
+        let remote_output = OutputFile {
+            filename: "output.mp4".to_string(),
+            download_url: format!("http://{addr}/output.mp4"),
+            size_bytes: total_size as u64,
+        };
+        let client = Client::new();
+        let midpoint = 2_500_000u64;
+
+        let (first, second) = tokio::try_join!(
+            download_range(&client, &remote_output, &target, 0, midpoint - 1),
+            download_range(
+                &client,
+                &remote_output,
+                &target,
+                midpoint,
+                total_size as u64 - 1,
+            ),
+        )
+        .expect("parallel ranges");
+
+        assert_eq!(first, midpoint);
+        assert_eq!(second, total_size as u64 - midpoint);
+
+        let written = std::fs::read(&target).expect("read downloaded file");
+        assert_eq!(written.len(), payload.len());
+        assert_eq!(written, *payload);
+
+        server.await.expect("server task");
     }
 
     #[tokio::test]
