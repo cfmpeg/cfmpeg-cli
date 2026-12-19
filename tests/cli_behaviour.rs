@@ -211,6 +211,10 @@ fn serve(stream: TcpStream, scenario: &Scenario, origin: &str, requests: &Mutex<
 
     let job_status = format!(r#"{{"job_id":"job_1","status":"{}"}}"#, scenario.status);
     let response = match (request.as_str(), scenario.delivery) {
+        ("GET /v1/usage", _) => json(
+            200,
+            r#"{"period_start":"2026-06-01","period_end":"2026-06-30","cpu_minutes":1.5,"jobs_count":2}"#,
+        ),
         ("GET /v1/jobs/job_1?include_output=1", _) => {
             let mut status: serde_json::Value = serde_json::from_str(&job_status).unwrap();
             if let Some(output) = scenario.bundled_output {
@@ -1772,4 +1776,75 @@ fn auth_status_ignores_blank_saved_keys() {
     assert!(String::from_utf8(output.stdout)
         .unwrap()
         .contains("Not authenticated."));
+}
+
+/// Drop the reader before spawning so even the first write gets a broken pipe.
+fn closed_stdout() -> Stdio {
+    let (reader, writer) = std::io::pipe().unwrap();
+    drop(reader);
+    writer.into()
+}
+
+#[test]
+fn closed_stdout_ends_reports_without_panicking() {
+    let api = MockApi::start(Scenario::default());
+    let (config, outputs) = workspace();
+    for args in [
+        &["--version"][..],
+        &["--help"],
+        &["help", "auth"],
+        &["config", "path"],
+        &["config", "show"],
+        &["auth", "status"],
+        &["auth", "logout"],
+        &["usage"],
+        &["cancel", "job_1"],
+    ] {
+        let output = cfmpeg(&api.api_base(), config.path())
+            .args(args)
+            .current_dir(outputs.path())
+            .stdout(closed_stdout())
+            .output()
+            .unwrap();
+        assert_eq!(
+            output.status.code(),
+            Some(0),
+            "{args:?}: {}",
+            stderr(&output)
+        );
+        assert!(output.stderr.is_empty(), "{args:?}: {}", stderr(&output));
+    }
+}
+
+#[test]
+fn closed_stdout_does_not_retry_a_completed_url_report() {
+    let api = MockApi::start(Scenario::default());
+    let (config, outputs) = workspace();
+    let output = cfmpeg(&api.api_base(), config.path())
+        .args(["--no-download", "-i", INPUT_URL, "out.mp4"])
+        .current_dir(outputs.path())
+        .stdout(closed_stdout())
+        .output()
+        .unwrap();
+
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    assert_eq!(
+        api.requests()
+            .iter()
+            .filter(|r| *r == "GET /v1/jobs/job_1/output")
+            .count(),
+        1
+    );
+    assert!(file_names(outputs.path()).is_empty());
+}
+
+#[test]
+fn closed_stdout_preserves_the_original_command_error() {
+    let (config, _) = workspace();
+    let output = cfmpeg(&unreachable_api_base(), config.path())
+        .stdout(closed_stdout())
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
+    assert!(stderr(&output).contains("no command or ffmpeg arguments provided"));
 }

@@ -458,7 +458,7 @@ async fn run_remote_job(
             "  {} remote outputs are ready. Skipping local download.",
             style("ok").green().bold()
         );
-        download::print_output_urls(&outputs.outputs);
+        download::print_output_urls(&outputs.outputs)?;
         eprintln!();
         eprintln!("  {} complete.", style("ok").green().bold());
     } else {

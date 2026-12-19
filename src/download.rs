@@ -12,6 +12,7 @@ use indicatif::ProgressBar;
 use reqwest::header::{HeaderValue, CONTENT_RANGE, ETAG, IF_MATCH};
 use reqwest::{Client, StatusCode};
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use tokio::io::{AsyncSeekExt, AsyncWriteExt, BufWriter};
@@ -73,10 +74,13 @@ pub async fn download_outputs(
         .await
 }
 
-pub fn print_output_urls(remote_outputs: &[OutputFile]) {
-    for line in format_output_urls(remote_outputs) {
-        println!("{line}");
-    }
+pub fn print_output_urls(remote_outputs: &[OutputFile]) -> Result<()> {
+    crate::report(|out| {
+        for line in format_output_urls(remote_outputs) {
+            writeln!(out, "{line}")?;
+        }
+        Ok(())
+    })
 }
 
 /// Downloads available batches during ingest, then reconciles the terminal listing.

@@ -27,6 +27,7 @@ use crate::config::Config;
 use crate::error::{CfmpegError, Result};
 use console::style;
 use serde::Serialize;
+use std::io::{self, Write};
 use std::process;
 
 #[tokio::main]
@@ -46,6 +47,16 @@ async fn main() {
     process::exit(exit_code);
 }
 
+/// A reader such as `head` may stop early. Only suppress broken pipes from
+/// writing the report itself, never from the operation being reported.
+fn report(write: impl FnOnce(&mut io::StdoutLock<'_>) -> io::Result<()>) -> Result<()> {
+    let mut out = io::stdout().lock();
+    match write(&mut out).and_then(|()| out.flush()) {
+        Err(error) if error.kind() == io::ErrorKind::BrokenPipe => Ok(()),
+        result => result.map_err(CfmpegError::Io),
+    }
+}
+
 /// Runs the command line and returns the process exit code.
 async fn run() -> Result<i32> {
     let raw_args: Vec<String> = std::env::args().skip(1).collect();
@@ -57,7 +68,7 @@ async fn run() -> Result<i32> {
             match action {
                 AuthAction::Login => auth::login(&mut config).await?,
                 AuthAction::Logout => auth::logout(&mut config)?,
-                AuthAction::Status => auth::status(&config),
+                AuthAction::Status => auth::status(&config)?,
             }
         }
         Command::Cancel { job_id } => cancel_job(&job_id).await?,
@@ -95,7 +106,7 @@ async fn run() -> Result<i32> {
             topic,
             exit_success,
         } => {
-            cli::print_help(topic);
+            report(|out| write!(out, "{}", cli::help_text(topic)))?;
             if !exit_success {
                 return Err(CfmpegError::ParseError(
                     "no command or ffmpeg arguments provided".to_string(),
@@ -103,7 +114,7 @@ async fn run() -> Result<i32> {
             }
         }
         Command::Usage => show_usage().await?,
-        Command::Version => show_version().await?,
+        Command::Version => show_version()?,
     }
 
     Ok(0)
@@ -114,16 +125,21 @@ async fn cancel_job(job_id: &str) -> Result<()> {
     let api = ApiClient::from_config(&config)?;
     let status = api.cancel_job(job_id).await?;
 
-    println!("{} {}", style("cancelled").yellow().bold(), status.job_id);
-
-    Ok(())
+    report(|out| {
+        writeln!(
+            out,
+            "{} {}",
+            style("cancelled").yellow().bold(),
+            status.job_id
+        )
+    })
 }
 
 fn handle_config_command(action: Option<ConfigAction>) -> Result<()> {
     match action {
         None | Some(ConfigAction::Path) => {
-            println!("{}", Config::config_path()?.display());
-            Ok(())
+            let path = Config::config_path()?;
+            report(|out| writeln!(out, "{}", path.display()))
         }
         Some(ConfigAction::Edit) => {
             let path = Config::config_path()?;
@@ -161,8 +177,7 @@ fn handle_config_command(action: Option<ConfigAction>) -> Result<()> {
             let contents = toml::to_string_pretty(&display_config).map_err(|error| {
                 CfmpegError::Config(format!("failed to render config: {error}"))
             })?;
-            println!("{contents}");
-            Ok(())
+            report(|out| writeln!(out, "{contents}"))
         }
     }
 }
@@ -172,11 +187,12 @@ async fn show_usage() -> Result<()> {
     let api = ApiClient::from_config(&config)?;
     let usage = api.get_usage().await?;
 
-    for line in format_usage_report(&usage) {
-        println!("{line}");
-    }
-
-    Ok(())
+    report(|out| {
+        for line in format_usage_report(&usage) {
+            writeln!(out, "{line}")?;
+        }
+        Ok(())
+    })
 }
 
 fn format_usage_report(usage: &UsageResponse) -> Vec<String> {
@@ -196,14 +212,14 @@ fn format_usage_report(usage: &UsageResponse) -> Vec<String> {
     ]
 }
 
-async fn show_version() -> Result<()> {
-    println!("cfmpeg {}", env!("CARGO_PKG_VERSION"));
-
-    if let Ok(config) = Config::load() {
-        println!("api base {}", config.api_base());
-    }
-
-    Ok(())
+fn show_version() -> Result<()> {
+    report(|out| {
+        writeln!(out, "cfmpeg {}", env!("CARGO_PKG_VERSION"))?;
+        if let Ok(config) = Config::load() {
+            writeln!(out, "api base {}", config.api_base())?;
+        }
+        Ok(())
+    })
 }
 
 fn format_money_from_millicents(value: i64, currency: &str) -> String {
@@ -242,6 +258,14 @@ struct DisplayConfig {
 mod tests {
     use super::{format_money_from_millicents, format_usage_report};
     use crate::api::UsageResponse;
+
+    #[test]
+    fn stdout_errors_other_than_broken_pipes_are_reported() {
+        let error =
+            super::report(|_| Err(std::io::ErrorKind::PermissionDenied.into())).unwrap_err();
+        assert!(matches!(error, crate::error::CfmpegError::Io(error)
+            if error.kind() == std::io::ErrorKind::PermissionDenied));
+    }
 
     #[test]
     fn formats_millicent_balances() {

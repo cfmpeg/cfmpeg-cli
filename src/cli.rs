@@ -59,7 +59,7 @@ pub enum HelpTopic {
     Usage,
 }
 
-fn help_text(topic: HelpTopic) -> &'static str {
+pub fn help_text(topic: HelpTopic) -> &'static str {
     match topic {
         HelpTopic::Global => concat!(
             "cfmpeg\n",
@@ -174,10 +174,6 @@ pub fn parse_args(raw_args: Vec<String>) -> Result<Command> {
         )),
         _ => parse_passthrough(raw_args),
     }
-}
-
-pub fn print_help(topic: HelpTopic) {
-    print!("{}", help_text(topic));
 }
 
 fn parse_auth(args: &[String]) -> Result<Command> {
