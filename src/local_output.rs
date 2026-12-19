@@ -6,6 +6,7 @@ use console::style;
 use std::ffi::OsString;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
+use tempfile::TempPath;
 use uuid::Uuid;
 
 /// Refuses outputs that ffmpeg itself would refuse to open, so that nothing is
@@ -21,6 +22,11 @@ pub fn preflight(inputs: &[Input], outputs: &[Output], overwrite: Overwrite) -> 
         })
         .collect();
 
+    // Use one prefix for the whole preflight and retain the probes until
+    // every name is checked. The filesystem resolves aliases, case and
+    // Unicode equivalence exactly as it will for the actual destinations.
+    let prefix = format!(".cf-try-{}-", &Uuid::new_v4().simple().to_string()[..8]);
+    let mut probes = Vec::with_capacity(outputs.len());
     for output in outputs {
         let path = &output.path;
         let not_writable = |reason: String| CfmpegError::OutputNotWritable {
@@ -44,6 +50,9 @@ pub fn preflight(inputs: &[Input], outputs: &[Output], overwrite: Overwrite) -> 
             Ok(metadata) if metadata.is_dir() => {
                 return Err(not_writable("it is a directory".to_string()));
             }
+            Ok(metadata) if !metadata.is_file() => {
+                return Err(not_writable("it is not a regular file".to_string()));
+            }
             Ok(_) if overwrite == Overwrite::Never => {
                 return Err(CfmpegError::OutputExists(path.display().to_string()));
             }
@@ -51,7 +60,11 @@ pub fn preflight(inputs: &[Input], outputs: &[Output], overwrite: Overwrite) -> 
                 return Err(not_writable("the existing file is read-only".to_string()));
             }
             Ok(_) => {}
-            Err(error) if error.kind() == ErrorKind::NotFound => {}
+            Err(error) if error.kind() == ErrorKind::NotFound => {
+                if overwrite == Overwrite::Never && path.symlink_metadata().is_ok() {
+                    return Err(CfmpegError::OutputExists(path.display().to_string()));
+                }
+            }
             Err(error) => return Err(not_writable(error.to_string())),
         }
 
@@ -63,17 +76,24 @@ pub fn preflight(inputs: &[Input], outputs: &[Output], overwrite: Overwrite) -> 
             )));
         }
 
-        // Creating a file is the portable way to learn whether a directory is
-        // writable; the file is removed again when the handle is dropped.
-        tempfile::Builder::new()
-            .prefix(".cfmpeg-")
+        let name = path
+            .file_name()
+            .ok_or_else(|| not_writable("it does not name a file".into()))?;
+        let probe = tempfile::Builder::new()
+            .prefix(&prefix)
+            .rand_bytes(0)
+            .suffix(name)
             .tempfile_in(directory)
             .map_err(|error| {
+                if error.kind() == ErrorKind::AlreadyExists {
+                    return not_writable("multiple outputs use this path".into());
+                }
                 not_writable(format!(
                     "directory `{}` is not writable ({error})",
                     directory.display()
                 ))
             })?;
+        probes.push(probe.into_temp_path());
     }
 
     Ok(())
@@ -85,7 +105,7 @@ pub fn preflight(inputs: &[Input], outputs: &[Output], overwrite: Overwrite) -> 
 /// interrupted download leaves no partial file behind and never touches a file
 /// that already exists at the destination.
 pub struct PartialOutput {
-    temp_path: PathBuf,
+    temp_path: TempPath,
     target: PathBuf,
 }
 
@@ -101,16 +121,16 @@ impl PartialOutput {
             .file_name()
             .ok_or_else(|| not_writable("it does not name a file".to_string()))?;
 
-        let unique = Uuid::new_v4().simple().to_string();
-        let mut temp_name = OsString::from(format!(".cfmpeg-{}-", &unique[..8]));
-        temp_name.push(file_name);
-        let temp_path = directory_of(target).join(temp_name);
-
-        std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&temp_path)
-            .map_err(|error| not_writable(error.to_string()))?;
+        let mut suffix = OsString::from("-");
+        suffix.push(file_name);
+        let temp_path = tempfile::Builder::new()
+            .prefix(".cfmpeg-")
+            .rand_bytes(8)
+            .suffix(&suffix)
+            // Use normal file creation permissions for new outputs.
+            .make_in(directory_of(target), |path| std::fs::File::create_new(path))
+            .map_err(|error| not_writable(error.to_string()))?
+            .into_temp_path();
 
         Ok(Self {
             temp_path,
@@ -123,29 +143,31 @@ impl PartialOutput {
         &self.temp_path
     }
 
-    /// Moves the finished file to its destination in one atomic rename.
+    /// Publishes the finished file without a check-then-rename race under `-n`.
     pub fn commit(self, overwrite: Overwrite) -> Result<()> {
-        match std::fs::metadata(&self.target) {
-            Ok(_) if overwrite == Overwrite::Never => {
-                return Err(CfmpegError::OutputExists(self.target.display().to_string()));
-            }
-            // A replaced file keeps its permissions, as it would when ffmpeg
-            // overwrites it in place.
-            Ok(existing) => std::fs::set_permissions(&self.temp_path, existing.permissions())?,
-            Err(_) => {}
+        if overwrite == Overwrite::Never {
+            return self
+                .temp_path
+                .persist_noclobber(&self.target)
+                .map_err(|error| {
+                    if error.error.kind() == ErrorKind::AlreadyExists {
+                        CfmpegError::OutputExists(self.target.display().to_string())
+                    } else {
+                        error.error.into()
+                    }
+                });
         }
 
-        std::fs::rename(&self.temp_path, &self.target)?;
-
-        Ok(())
-    }
-}
-
-impl Drop for PartialOutput {
-    fn drop(&mut self) {
-        // After a commit the temporary file no longer exists and this fails,
-        // which is fine; in every other case it removes the partial file.
-        let _ = std::fs::remove_file(&self.temp_path);
+        // A replaced file keeps its permissions, as it would when ffmpeg
+        // overwrites it in place.
+        match std::fs::metadata(&self.target) {
+            Ok(existing) => std::fs::set_permissions(&self.temp_path, existing.permissions())?,
+            Err(error) if error.kind() == ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+        self.temp_path
+            .persist(&self.target)
+            .map_err(|error| error.error.into())
     }
 }
 
@@ -294,6 +316,56 @@ mod tests {
             Overwrite::Never
         )
         .is_ok());
+    }
+
+    #[test]
+    fn preflight_refuses_duplicate_destinations_before_downloading() {
+        let directory = tempfile::tempdir().unwrap();
+        let subdir = directory.path().join("subdir");
+        fs::create_dir(&subdir).unwrap();
+        let outputs = [
+            output(directory.path().join("out.mp4")),
+            output(subdir.join("../out.mp4")),
+        ];
+        let error = preflight(&[], &outputs, Overwrite::Allowed).unwrap_err();
+        assert!(error.to_string().contains("multiple outputs"));
+        assert_eq!(entries(directory.path()), ["subdir"]);
+    }
+
+    #[test]
+    fn preflight_respects_the_destinations_case_sensitivity() {
+        let directory = tempfile::tempdir().unwrap();
+        let lower = directory.path().join("out.mp4");
+        let upper = directory.path().join("OUT.mp4");
+        fs::write(&lower, b"original").unwrap();
+        let distinct = !upper.exists();
+        let result = preflight(
+            &[],
+            &[output(lower.clone()), output(upper)],
+            Overwrite::Allowed,
+        );
+        assert_eq!(result.is_ok(), distinct);
+        assert_eq!(fs::read(lower).unwrap(), b"original");
+        assert_eq!(entries(directory.path()), ["out.mp4"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn never_overwrite_preserves_a_dangling_symlink() {
+        let directory = tempfile::tempdir().unwrap();
+        let target = directory.path().join("out.mp4");
+        let partial = PartialOutput::create(&target).unwrap();
+        std::os::unix::fs::symlink("missing", &target).unwrap();
+        assert!(matches!(
+            preflight(&[], &[output(target.clone())], Overwrite::Never),
+            Err(CfmpegError::OutputExists(_))
+        ));
+        assert!(matches!(
+            partial.commit(Overwrite::Never),
+            Err(CfmpegError::OutputExists(_))
+        ));
+        assert_eq!(fs::read_link(&target).unwrap(), Path::new("missing"));
+        assert_eq!(entries(directory.path()), ["out.mp4"]);
     }
 
     #[test]

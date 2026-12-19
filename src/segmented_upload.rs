@@ -5,17 +5,17 @@ use crate::api::{
 };
 use crate::error::{CfmpegError, Result};
 use crate::media_tools::ffmpeg_binary;
-use crate::transfer::{file_name_or, retry_with_backoff, signed_put, transfer_progress_bar};
+use crate::transfer::{
+    file_name_or, put_bytes, signed_put, transfer_progress_bar, TRANSFER_IDLE_TIMEOUT,
+};
 use futures::stream::FuturesUnordered;
 use futures::StreamExt;
 use indicatif::ProgressBar;
-use reqwest::header::CONTENT_LENGTH;
 use reqwest::Client;
 use std::collections::{BTreeSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use tokio::process::Command;
-use tokio_util::io::ReaderStream;
 
 const MIN_CONCURRENT_SEGMENT_UPLOADS: usize = 2;
 const MAX_CONCURRENT_SEGMENT_UPLOADS: usize = 8;
@@ -36,8 +36,40 @@ struct SegmentUploadState {
     queued_segments: VecDeque<(u32, PathBuf, SegmentUploadTarget)>,
     completed_indices: BTreeSet<u32>,
     contiguous_uploaded_count: u32,
-    last_reported_count: u32,
+    uploads_since_report: usize,
+    last_reported_count: Option<u32>,
     uploaded_bytes: u64,
+}
+
+impl SegmentUploadState {
+    fn should_report(&self, concurrency: usize) -> bool {
+        // A prewarmed worker only claims the job once it can read the first segment.
+        if self.contiguous_uploaded_count > 0 && self.last_reported_count.unwrap_or(0) == 0 {
+            return true;
+        }
+
+        // While a gap persists, send one heartbeat per batch instead of
+        // repeatedly telling the worker the same segment count.
+        let threshold = if self.last_reported_count == Some(self.contiguous_uploaded_count) {
+            MAX_SEGMENT_TARGET_BATCH_SIZE
+        } else {
+            concurrency
+        };
+        self.uploads_since_report >= threshold
+    }
+
+    fn record_completion(&mut self, index: u32) {
+        // Keep checking in even if an early PUT is retrying. The worker
+        // may only consume the gap-free prefix of successfully uploaded files.
+        self.uploads_since_report += 1;
+        self.completed_indices.insert(index);
+        while self
+            .completed_indices
+            .remove(&self.contiguous_uploaded_count)
+        {
+            self.contiguous_uploaded_count += 1;
+        }
+    }
 }
 
 /// Produces local segments, uploads them through signed targets, and returns the count.
@@ -52,7 +84,7 @@ pub async fn upload_segmented_file(
 ) -> Result<u32> {
     let segment_duration_seconds = ingest.segment_duration_seconds.ok_or_else(|| {
         CfmpegError::Protocol("segmented uploads require segment_duration_seconds".to_string())
-    })? as usize;
+    })?;
 
     if segment_duration_seconds == 0 {
         return Err(CfmpegError::Protocol(
@@ -60,7 +92,7 @@ pub async fn upload_segmented_file(
         ));
     }
 
-    let file_size = std::fs::metadata(file_path)?.len();
+    let file_size = tokio::fs::metadata(file_path).await?.len();
     let filename = file_name_or(file_path, "input");
     let progress = transfer_progress_bar("Uploading", file_size, filename.clone());
 
@@ -95,7 +127,9 @@ pub async fn upload_segmented_file(
         // An interrupted upload must not leave the segmenter running.
         .kill_on_drop(true);
 
-    let mut child = segmenter.spawn()?;
+    let helper = crate::stream::wait_for_helper(segmenter.spawn()?);
+    tokio::pin!(helper);
+    let mut finalized = false;
     let mut state = SegmentUploadState::default();
     let context = SegmentUploadContext {
         api,
@@ -109,57 +143,54 @@ pub async fn upload_segmented_file(
     let mut in_flight = FuturesUnordered::new();
 
     loop {
-        enqueue_ready_segments(&context, &mut state, false).await?;
+        // Keep at most one batch of signed URLs queued, even when FFmpeg
+        // produces segments much faster than the connection can upload them.
+        if state.queued_segments.is_empty() && in_flight.len() < concurrency {
+            enqueue_ready_segments(&context, &mut state, finalized).await?;
+        }
         fill_upload_window(&context, &mut state, &mut in_flight, concurrency);
 
-        if child.try_wait()?.is_some() {
-            break;
-        }
-
         if in_flight.is_empty() {
-            flush_ingest_progress(&context, &mut state, false).await?;
-            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-            continue;
+            if finalized {
+                break;
+            }
+            flush_ingest_progress(&context, &mut state).await?;
         }
 
         tokio::select! {
-            Some(completed) = in_flight.next() => {
+            result = &mut helper, if !finalized => {
+                let (status, stderr) = result?;
+                if !status.success() {
+                    progress.abandon_with_message(filename);
+                    return Err(CfmpegError::Upload {
+                        filename: file_path.display().to_string(),
+                        reason: if stderr.trim().is_empty() {
+                            format!("segmenter exited with status {status}")
+                        } else {
+                            stderr.trim().to_owned()
+                        },
+                    });
+                }
+                finalized = true;
+            }
+            Some(completed) = in_flight.next(), if !in_flight.is_empty() => {
                 record_uploaded_segment(&context, &mut state, completed?).await?;
-                if state.contiguous_uploaded_count >= state.last_reported_count + concurrency as u32 {
-                    flush_ingest_progress(&context, &mut state, false).await?;
+                if (!finalized || !in_flight.is_empty() || !state.queued_segments.is_empty())
+                    && state.should_report(concurrency)
+                {
+                    flush_ingest_progress(&context, &mut state).await?;
                 }
             }
-            _ = tokio::time::sleep(std::time::Duration::from_millis(50)) => {}
+            _ = tokio::time::sleep(std::time::Duration::from_millis(50)),
+                if !finalized && in_flight.len() < concurrency => {}
         }
     }
 
-    let output = child.wait_with_output().await?;
-    if !output.status.success() {
-        let detail = String::from_utf8_lossy(&output.stderr).trim().to_string();
-        progress.abandon_with_message(filename);
+    if state.contiguous_uploaded_count == 0 {
         return Err(CfmpegError::Upload {
-            filename: file_path.display().to_string(),
-            reason: if detail.is_empty() {
-                format!("segmenter exited with status {}", output.status)
-            } else {
-                detail
-            },
+            filename,
+            reason: "segmenter produced no segments".into(),
         });
-    }
-
-    loop {
-        enqueue_ready_segments(&context, &mut state, true).await?;
-        fill_upload_window(&context, &mut state, &mut in_flight, concurrency);
-
-        let Some(completed) = in_flight.next().await else {
-            break;
-        };
-        record_uploaded_segment(&context, &mut state, completed?).await?;
-        if (!in_flight.is_empty() || !state.queued_segments.is_empty())
-            && state.contiguous_uploaded_count >= state.last_reported_count + concurrency as u32
-        {
-            flush_ingest_progress(&context, &mut state, false).await?;
-        }
     }
 
     progress.finish_with_message(filename);
@@ -172,47 +203,34 @@ async fn enqueue_ready_segments(
     state: &mut SegmentUploadState,
     include_last_segment: bool,
 ) -> Result<()> {
-    loop {
-        let ready_segments = ready_segment_paths(
-            context.segment_dir,
-            state.next_discovered_index,
-            include_last_segment,
-            MAX_SEGMENT_TARGET_BATCH_SIZE,
-        );
+    let ready_segments = ready_segment_paths(
+        context.segment_dir,
+        state.next_discovered_index,
+        include_last_segment,
+        MAX_SEGMENT_TARGET_BATCH_SIZE,
+    );
 
-        if ready_segments.is_empty() {
-            return Ok(());
-        }
-
-        let targets = context
-            .api
-            .request_segment_upload_targets(
-                context.job_id,
-                &SegmentUploadTargetsRequest {
-                    start_index: state.next_discovered_index,
-                    count: ready_segments.len() as u32,
-                },
-            )
-            .await?;
-
-        if targets.len() != ready_segments.len() {
-            return Err(CfmpegError::Protocol(format!(
-                "segment target batch returned {} targets for {} ready segments",
-                targets.len(),
-                ready_segments.len()
-            )));
-        }
-
-        let discovered = ready_segments.len() as u32;
-        for ((index, path), target) in ready_segments.into_iter().zip(targets) {
-            state.queued_segments.push_back((index, path, target));
-        }
-        state.next_discovered_index += discovered;
-
-        if discovered < MAX_SEGMENT_TARGET_BATCH_SIZE as u32 {
-            return Ok(());
-        }
+    if ready_segments.is_empty() {
+        return Ok(());
     }
+
+    let targets = context
+        .api
+        .request_segment_upload_targets(
+            context.job_id,
+            &SegmentUploadTargetsRequest {
+                start_index: state.next_discovered_index,
+                count: ready_segments.len() as u32,
+            },
+        )
+        .await?;
+
+    state.next_discovered_index += ready_segments.len() as u32;
+    for ((index, path), target) in ready_segments.into_iter().zip(targets) {
+        state.queued_segments.push_back((index, path, target));
+    }
+
+    Ok(())
 }
 
 type SegmentUploadFuture<'a> =
@@ -230,7 +248,8 @@ fn fill_upload_window<'a>(
         };
         let client = context.client.clone();
         in_flight.push(Box::pin(async move {
-            let bytes_uploaded = upload_segment_file(&client, &path, &target).await?;
+            let bytes_uploaded =
+                upload_segment_file(&client, &path, &target, TRANSFER_IDLE_TIMEOUT).await?;
             Ok((index, path, bytes_uploaded))
         }));
     }
@@ -244,14 +263,7 @@ async fn record_uploaded_segment(
     state.uploaded_bytes = (state.uploaded_bytes + bytes_uploaded).min(context.total_bytes);
     context.progress.set_position(state.uploaded_bytes);
     tokio::fs::remove_file(&path).await?;
-    state.completed_indices.insert(index);
-
-    while state
-        .completed_indices
-        .remove(&state.contiguous_uploaded_count)
-    {
-        state.contiguous_uploaded_count += 1;
-    }
+    state.record_completion(index);
 
     Ok(())
 }
@@ -259,13 +271,12 @@ async fn record_uploaded_segment(
 async fn flush_ingest_progress(
     context: &SegmentUploadContext<'_>,
     state: &mut SegmentUploadState,
-    force: bool,
 ) -> Result<()> {
-    if !force && state.contiguous_uploaded_count <= state.last_reported_count {
+    if state.uploads_since_report == 0 {
         return Ok(());
     }
 
-    context
+    let status = context
         .api
         .report_segmented_ingest_progress(
             context.job_id,
@@ -274,7 +285,11 @@ async fn flush_ingest_progress(
             },
         )
         .await?;
-    state.last_reported_count = state.contiguous_uploaded_count;
+    if let Some(result) = crate::job::terminal_result(&status.status, status.error) {
+        result?;
+    }
+    state.last_reported_count = Some(state.contiguous_uploaded_count);
+    state.uploads_since_report = 0;
 
     Ok(())
 }
@@ -314,40 +329,17 @@ async fn upload_segment_file(
     client: &Client,
     file_path: &Path,
     target: &SegmentUploadTarget,
+    idle_timeout: std::time::Duration,
 ) -> Result<u64> {
     let file_size = tokio::fs::metadata(file_path).await?.len();
-    let upload_error = |reason: String| CfmpegError::Upload {
-        filename: file_path.display().to_string(),
-        reason,
-    };
-
-    retry_with_backoff(|| async {
-        let input = tokio::fs::File::open(file_path)
-            .await
-            .map_err(|error| upload_error(error.to_string()))?;
-        let body = reqwest::Body::wrap_stream(ReaderStream::with_capacity(
-            input,
-            crate::transfer::STREAM_BUFFER_BYTES,
-        ));
-
-        let response = signed_put(client, &target.upload_url, &target.headers, "video/mp4")
-            .header(CONTENT_LENGTH, file_size.to_string())
-            .body(body)
-            .send()
-            .await
-            .map_err(|error| upload_error(format!("segment {} failed: {error}", target.index)))?;
-
-        if !response.status().is_success() {
-            return Err(upload_error(format!(
-                "segment {} failed with status {}",
-                target.index,
-                response.status()
-            )));
-        }
-
-        Ok(())
+    put_bytes(file_path, 0, file_size, idle_timeout, || {
+        signed_put(client, &target.upload_url, &target.headers, "video/mp4")
     })
-    .await?;
+    .await
+    .map_err(|error| CfmpegError::Upload {
+        filename: file_path.display().to_string(),
+        reason: format!("segment {} failed: {error}", target.index),
+    })?;
 
     Ok(file_size)
 }
@@ -367,6 +359,77 @@ fn segment_upload_concurrency(file_size: u64) -> usize {
 #[cfg(test)]
 mod tests {
     use super::{ready_segment_paths, segment_upload_concurrency};
+
+    #[tokio::test]
+    async fn stalled_signed_segment_put_retries_with_identical_bytes() {
+        let (url, server) =
+            crate::transfer::mock_storage(vec!["", "200 OK\r\nContent-Length: 0\r\n\r\n"]).await;
+        let target = super::SegmentUploadTarget {
+            index: 7,
+            upload_url: format!("{url}/segment/7?signature=a%2Bb"),
+            headers: std::collections::HashMap::from([("x-signed".into(), "required".into())]),
+        };
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let bytes: Vec<_> = (0..=255u8)
+            .cycle()
+            .take(crate::transfer::STREAM_BUFFER_BYTES + 37)
+            .collect();
+        std::fs::write(file.path(), &bytes).unwrap();
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let uploaded = super::upload_segment_file(
+            &client,
+            file.path(),
+            &target,
+            std::time::Duration::from_secs(1),
+        )
+        .await
+        .unwrap();
+        assert_eq!(uploaded, bytes.len() as u64);
+        let requests = server.await.unwrap();
+        assert_eq!(requests.len(), 2);
+        for (headers, body) in requests {
+            assert!(headers.starts_with("PUT /segment/7?signature=a%2Bb HTTP/1.1\r\n"));
+            let headers = headers.to_ascii_lowercase();
+            assert!(headers.contains("x-signed: required\r\n"));
+            assert!(headers.contains("content-type: video/mp4\r\n"));
+            assert_eq!(body, bytes);
+        }
+    }
+
+    #[test]
+    fn report_the_first_readable_segment_before_waiting_for_a_full_batch() {
+        let mut state = super::SegmentUploadState::default();
+        state.record_completion(1);
+        assert!(!state.should_report(8));
+        state.record_completion(0);
+        assert!(state.should_report(8));
+        state.last_reported_count = Some(0);
+        assert!(state.should_report(8));
+        state.last_reported_count = Some(2);
+        assert!(!state.should_report(8));
+    }
+
+    #[test]
+    fn out_of_order_uploads_keep_reporting_only_the_contiguous_prefix() {
+        let mut state = super::SegmentUploadState::default();
+        for index in [0, 3, 2, 4] {
+            state.record_completion(index);
+        }
+        assert!(state.should_report(2));
+        assert_eq!(state.contiguous_uploaded_count, 1);
+        state.last_reported_count = Some(1);
+        state.uploads_since_report = 0;
+        for index in 5..68 {
+            state.record_completion(index);
+        }
+        assert!(!state.should_report(2));
+        state.record_completion(68);
+        assert!(state.should_report(2));
+        assert_eq!(state.contiguous_uploaded_count, 1);
+        state.record_completion(1);
+        assert_eq!(state.contiguous_uploaded_count, 69);
+        assert!(state.completed_indices.is_empty());
+    }
 
     #[test]
     fn scales_segment_upload_concurrency_with_file_size() {

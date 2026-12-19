@@ -3,17 +3,21 @@ use crate::error::{CfmpegError, Result};
 use crate::local_output::PartialOutput;
 use crate::media_tools::ffmpeg_binary;
 use crate::parser::{Output, Overwrite};
-use crate::transfer::{file_name_or, retry_with_backoff, transfer_progress_bar};
-use futures::{stream, StreamExt};
+use crate::transfer::{
+    file_name_or, retry_transfer, transfer_progress_bar, TransferError, STREAM_BUFFER_BYTES,
+    TRANSFER_IDLE_TIMEOUT,
+};
+use futures::{stream, StreamExt, TryStreamExt};
 use indicatif::ProgressBar;
-use reqwest::header::CONTENT_RANGE;
-use reqwest::Client;
-use std::collections::HashMap;
+use reqwest::header::{HeaderValue, CONTENT_RANGE, ETAG, IF_MATCH};
+use reqwest::{Client, StatusCode};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use tokio::io::{AsyncSeekExt, AsyncWriteExt, BufWriter};
 use tokio::process::Command;
 use tokio::sync::oneshot;
+use tokio::time::timeout;
 
 const PARALLEL_DOWNLOAD_THRESHOLD_BYTES: u64 = 128 * 1024 * 1024;
 const PARALLEL_DOWNLOAD_CHUNK_SIZE_BYTES: u64 = 16 * 1024 * 1024;
@@ -33,52 +37,40 @@ pub async fn download_outputs(
         ));
     }
 
-    let default_dir = requested_outputs
-        .first()
-        .and_then(|output| output.path.parent())
-        .unwrap_or_else(|| Path::new("."))
-        .to_path_buf();
-
-    let mut requested_by_name: HashMap<String, PathBuf> = requested_outputs
-        .iter()
-        .map(|output| (output.remote_name.clone(), output.path.clone()))
-        .collect();
-
-    let targets: Vec<(&OutputFile, PathBuf)> = remote_outputs
-        .iter()
-        .enumerate()
-        .map(|(index, remote_output)| {
-            let target_path = requested_by_name
-                .remove(&remote_output.filename)
-                .or_else(|| {
-                    requested_outputs
-                        .get(index)
-                        .map(|output| output.path.clone())
-                })
-                .unwrap_or_else(|| default_dir.join(&remote_output.filename));
-            (remote_output, target_path)
-        })
-        .collect();
-
-    if targets.len() == 1 {
-        let (remote_output, target_path) = &targets[0];
-        download_file(client, remote_output, target_path, overwrite).await?;
-        return Ok(());
+    if requested_outputs.len() != remote_outputs.len() {
+        return Err(CfmpegError::Protocol(format!(
+            "received {} outputs, expected {}",
+            remote_outputs.len(),
+            requested_outputs.len()
+        )));
     }
 
-    let results: Vec<Result<()>> = stream::iter(targets)
-        .map(|(remote_output, target_path)| async move {
-            download_file(client, remote_output, &target_path, overwrite).await
+    // Resolve the entire listing before writing. Mixing positional fallbacks
+    // and name matches can send two concurrent downloads to the same path.
+    let mut requested_by_name: HashMap<_, _> = requested_outputs
+        .iter()
+        .map(|output| (output.remote_name.as_str(), &output.path))
+        .collect();
+    let targets = remote_outputs
+        .iter()
+        .map(|remote| {
+            let path = requested_by_name
+                .remove(remote.filename.as_str())
+                .ok_or_else(|| {
+                    CfmpegError::Protocol(format!(
+                        "unexpected or duplicate output `{}`",
+                        remote.filename
+                    ))
+                })?;
+            Ok((remote, path))
         })
+        .collect::<Result<Vec<_>>>()?;
+
+    stream::iter(targets)
+        .map(|(remote, path)| download_file(client, remote, path, overwrite))
         .buffer_unordered(MAX_CONCURRENT_FILE_DOWNLOADS)
-        .collect()
-        .await;
-
-    for result in results {
-        result?;
-    }
-
-    Ok(())
+        .try_collect::<()>()
+        .await
 }
 
 pub fn print_output_urls(remote_outputs: &[OutputFile]) {
@@ -145,7 +137,7 @@ pub async fn download_completed_batches(
 
 struct BatchFiles {
     directory: tempfile::TempDir,
-    downloaded: HashMap<u32, PathBuf>,
+    downloaded: BTreeMap<u32, PathBuf>,
 }
 
 impl BatchFiles {
@@ -154,7 +146,7 @@ impl BatchFiles {
             directory: tempfile::Builder::new()
                 .prefix("cfmpeg-output-batches-")
                 .tempdir()?,
-            downloaded: HashMap::new(),
+            downloaded: BTreeMap::new(),
         })
     }
 
@@ -169,49 +161,36 @@ impl BatchFiles {
             ));
         }
 
-        let pending: Vec<(u32, OutputFile, PathBuf)> = listing
+        let mut seen = HashSet::new();
+        for batch in &listing.batches {
+            if !seen.insert(batch.index) {
+                return Err(CfmpegError::Protocol(format!(
+                    "duplicate progressive output batch {}",
+                    batch.index
+                )));
+            }
+        }
+
+        let pending = listing
             .batches
             .into_iter()
-            .filter(|batch| !self.downloaded.contains_key(&batch.index))
-            .map(|batch| {
-                let batch_path = self
-                    .directory
-                    .path()
-                    .join(format!("batch_{:05}.mp4", batch.index));
-                (
-                    batch.index,
-                    OutputFile {
-                        filename: batch.filename,
-                        download_url: batch.download_url,
-                        size_bytes: batch.size_bytes,
-                    },
-                    batch_path,
-                )
-            })
-            .collect();
-
-        if pending.len() <= 1 {
-            for (index, output_file, batch_path) in pending {
-                download_file(client, &output_file, &batch_path, Overwrite::Allowed).await?;
-                self.downloaded.insert(index, batch_path);
-            }
-            return Ok(());
-        }
-
-        let results: Vec<Result<(u32, PathBuf)>> = stream::iter(pending)
-            .map(|(index, output_file, batch_path)| async move {
-                download_file(client, &output_file, &batch_path, Overwrite::Allowed).await?;
-                Ok((index, batch_path))
+            .filter(|batch| !self.downloaded.contains_key(&batch.index));
+        let directory = self.directory.path();
+        let completed: Vec<_> = stream::iter(pending)
+            .map(|batch| async move {
+                let path = directory.join(format!("batch_{:05}.mp4", batch.index));
+                let output = OutputFile {
+                    filename: batch.filename,
+                    download_url: batch.download_url,
+                    size_bytes: batch.size_bytes,
+                };
+                download_file(client, &output, &path, Overwrite::Never).await?;
+                Ok::<_, CfmpegError>((batch.index, path))
             })
             .buffer_unordered(MAX_CONCURRENT_FILE_DOWNLOADS)
-            .collect()
-            .await;
-
-        for result in results {
-            let (index, batch_path) = result?;
-            self.downloaded.insert(index, batch_path);
-        }
-
+            .try_collect()
+            .await?;
+        self.downloaded.extend(completed);
         Ok(())
     }
 
@@ -233,16 +212,13 @@ impl BatchFiles {
         overwrite: Overwrite,
         final_batch_count: Option<u32>,
     ) -> Result<()> {
-        let mut ordered_batches: Vec<(u32, PathBuf)> = self.downloaded.into_iter().collect();
-        ordered_batches.sort_by_key(|(index, _)| *index);
-
-        if ordered_batches.is_empty() {
+        if self.downloaded.is_empty() {
             return Err(CfmpegError::Protocol(
                 "job completed without any progressive output batches".to_string(),
             ));
         }
 
-        for (expected, (index, _)) in ordered_batches.iter().enumerate() {
+        for (expected, index) in self.downloaded.keys().enumerate() {
             if *index as usize != expected {
                 return Err(CfmpegError::Protocol(format!(
                     "progressive output batch {expected} is missing (next available index is {index})"
@@ -251,7 +227,7 @@ impl BatchFiles {
         }
 
         if let Some(expected) = final_batch_count {
-            let received = ordered_batches.len();
+            let received = self.downloaded.len();
             if received != expected as usize {
                 return Err(CfmpegError::Protocol(format!(
                     "received {received} progressive output batches, expected {expected}"
@@ -259,7 +235,7 @@ impl BatchFiles {
             }
         }
 
-        let paths: Vec<PathBuf> = ordered_batches.into_iter().map(|(_, path)| path).collect();
+        let paths: Vec<_> = self.downloaded.into_values().collect();
         concat_progressive_batches(&ffmpeg_binary()?, &paths, target_path, overwrite).await
     }
 }
@@ -278,12 +254,24 @@ async fn download_file(
     let partial = PartialOutput::create(target_path)?;
     let progress = transfer_progress_bar("Downloading", total_bytes, filename.clone());
 
-    let download_result = if should_parallel_download(total_bytes)
-        && supports_parallel_download(client, &remote_output.download_url, total_bytes).await
-    {
-        download_file_parallel(client, remote_output, partial.path(), &progress).await
+    let download_result = if let Some(probe) = probe_ranges(client, remote_output).await {
+        download_file_parallel(
+            client,
+            remote_output,
+            partial.path(),
+            &progress,
+            probe.etag.as_ref(),
+        )
+        .await
     } else {
-        download_file_sequential(client, remote_output, partial.path(), &progress).await
+        download_bytes(
+            client,
+            remote_output,
+            partial.path(),
+            Download::Full(&progress),
+        )
+        .await
+        .map(|_| ())
     };
 
     match download_result.and_then(|()| partial.commit(overwrite)) {
@@ -302,81 +290,33 @@ fn should_parallel_download(size_bytes: u64) -> bool {
     size_bytes >= PARALLEL_DOWNLOAD_THRESHOLD_BYTES
 }
 
-async fn supports_parallel_download(client: &Client, url: &str, size_bytes: u64) -> bool {
-    let Ok(response) = client.get(url).header("Range", "bytes=0-0").send().await else {
-        return false;
-    };
-
-    if response.status().as_u16() != 206 {
-        return false;
-    }
-
-    let Some(content_range) = response.headers().get(CONTENT_RANGE) else {
-        return false;
-    };
-
-    let Ok(content_range) = content_range.to_str() else {
-        return false;
-    };
-
-    content_range.starts_with("bytes 0-0/") && content_range.ends_with(&format!("/{size_bytes}"))
+struct RangeSupport {
+    etag: Option<HeaderValue>,
 }
 
-async fn download_file_sequential(
-    client: &Client,
-    remote_output: &OutputFile,
-    target_path: &Path,
-    progress: &ProgressBar,
-) -> Result<()> {
-    let response = client
-        .get(&remote_output.download_url)
-        .send()
+async fn probe_ranges(client: &Client, output: &OutputFile) -> Option<RangeSupport> {
+    if !should_parallel_download(output.size_bytes) {
+        return None;
+    }
+    let request = client
+        .get(&output.download_url)
+        .header("Range", "bytes=0-0");
+    let response = timeout(TRANSFER_IDLE_TIMEOUT, request.send())
         .await
-        .map_err(|error| CfmpegError::Download {
-            filename: remote_output.filename.clone(),
-            reason: error.to_string(),
-        })?;
-
-    if !response.status().is_success() {
-        return Err(CfmpegError::Download {
-            filename: remote_output.filename.clone(),
-            reason: format!("unexpected status {}", response.status()),
-        });
+        .ok()?
+        .ok()?;
+    if response.status() != StatusCode::PARTIAL_CONTENT
+        || response.headers().get(CONTENT_RANGE)?
+            != format!("bytes 0-0/{}", output.size_bytes).as_str()
+    {
+        return None;
     }
-
-    let file = tokio::fs::OpenOptions::new()
-        .write(true)
-        .open(target_path)
-        .await?;
-    let mut writer = BufWriter::with_capacity(256 * 1024, file);
-    let mut stream = response.bytes_stream();
-    let mut received = 0u64;
-
-    while let Some(chunk) = stream.next().await {
-        let chunk = chunk.map_err(|error| CfmpegError::Download {
-            filename: remote_output.filename.clone(),
-            reason: error.to_string(),
-        })?;
-
-        writer.write_all(&chunk).await?;
-        received += chunk.len() as u64;
-        progress.inc(chunk.len() as u64);
-    }
-
-    writer.flush().await?;
-
-    // The API reports a size of 0 when it does not know it.
-    if remote_output.size_bytes > 0 && received != remote_output.size_bytes {
-        return Err(CfmpegError::Download {
-            filename: remote_output.filename.clone(),
-            reason: format!(
-                "received {received} bytes, expected {}",
-                remote_output.size_bytes
-            ),
-        });
-    }
-
-    Ok(())
+    let etag = response
+        .headers()
+        .get(ETAG)
+        .filter(|tag| !tag.as_bytes().starts_with(b"W/"))
+        .cloned();
+    Some(RangeSupport { etag })
 }
 
 async fn download_file_parallel(
@@ -384,9 +324,9 @@ async fn download_file_parallel(
     remote_output: &OutputFile,
     target_path: &Path,
     progress: &ProgressBar,
+    etag: Option<&HeaderValue>,
 ) -> Result<()> {
     let total_bytes = remote_output.size_bytes;
-    let concurrency = download_concurrency(total_bytes);
     let ranges = build_download_ranges(total_bytes, PARALLEL_DOWNLOAD_CHUNK_SIZE_BYTES);
 
     let file = tokio::fs::OpenOptions::new()
@@ -396,32 +336,29 @@ async fn download_file_parallel(
     file.set_len(total_bytes).await?;
     drop(file);
 
-    let results: Vec<Result<()>> = stream::iter(ranges)
+    stream::iter(ranges)
         .map(|(start, end)| async move {
-            let bytes_downloaded =
-                download_range(client, remote_output, target_path, start, end).await?;
-            progress.inc(bytes_downloaded);
-
+            let bytes = download_bytes(
+                client,
+                remote_output,
+                target_path,
+                Download::Range { start, end, etag },
+            )
+            .await?;
+            progress.inc(bytes);
             Ok(())
         })
-        .buffer_unordered(concurrency)
-        .collect()
-        .await;
-
-    results.into_iter().collect()
+        .buffer_unordered(download_concurrency(total_bytes))
+        .try_collect::<()>()
+        .await
 }
 
-fn build_download_ranges(size_bytes: u64, chunk_size_bytes: u64) -> Vec<(u64, u64)> {
-    let mut ranges = Vec::new();
-    let mut start = 0;
-
-    while start < size_bytes {
-        let end = (start + chunk_size_bytes - 1).min(size_bytes - 1);
-        ranges.push((start, end));
-        start = end + 1;
-    }
-
-    ranges
+fn build_download_ranges(size_bytes: u64, chunk_size: u64) -> impl Iterator<Item = (u64, u64)> {
+    (0..size_bytes.div_ceil(chunk_size)).map(move |index| {
+        let start = index * chunk_size;
+        let end = start.saturating_add(chunk_size).min(size_bytes) - 1;
+        (start, end)
+    })
 }
 
 fn download_concurrency(size_bytes: u64) -> usize {
@@ -434,59 +371,117 @@ fn download_concurrency(size_bytes: u64) -> usize {
     }
 }
 
-async fn download_range(
+#[derive(Clone, Copy)]
+enum Download<'a> {
+    Full(&'a ProgressBar),
+    Range {
+        start: u64,
+        end: u64,
+        etag: Option<&'a HeaderValue>,
+    },
+}
+
+async fn download_bytes(
     client: &Client,
-    remote_output: &OutputFile,
-    target_path: &Path,
-    start: u64,
-    end: u64,
+    output: &OutputFile,
+    path: &Path,
+    download: Download<'_>,
 ) -> Result<u64> {
-    let expected_size = end - start + 1;
-    let download_error = |reason: String| CfmpegError::Download {
-        filename: remote_output.filename.clone(),
-        reason,
-    };
-
-    let response = retry_with_backoff(|| async {
-        let response = client
-            .get(&remote_output.download_url)
-            .header("Range", format!("bytes={start}-{end}"))
-            .send()
-            .await
-            .map_err(|error| download_error(error.to_string()))?;
-
-        if response.status().as_u16() != 206 {
-            return Err(download_error(format!(
-                "range {start}-{end} failed with status {}",
-                response.status()
-            )));
+    retry_transfer(|| async {
+        let mut request = client.get(&output.download_url);
+        if let Download::Range { start, end, etag } = download {
+            request = request.header("Range", format!("bytes={start}-{end}"));
+            if let Some(tag) = etag {
+                request = request.header(IF_MATCH, tag);
+            }
         }
+        let mut response = timeout(TRANSFER_IDLE_TIMEOUT, request.send())
+            .await
+            .map_err(|_| TransferError::Timeout)??;
 
-        Ok(response)
+        let expected = match download {
+            Download::Full(progress) => {
+                if response.status() != StatusCode::OK {
+                    return Err(TransferError::Status(response.status()));
+                }
+                progress.set_position(0);
+                output.size_bytes
+            }
+            Download::Range { start, end, etag } => {
+                if response.status() != StatusCode::PARTIAL_CONTENT {
+                    return Err(TransferError::Status(response.status()));
+                }
+                let expected_range = format!("bytes {start}-{end}/{}", output.size_bytes);
+                if response
+                    .headers()
+                    .get(CONTENT_RANGE)
+                    .is_none_or(|value| value != expected_range.as_str())
+                {
+                    return Err(TransferError::Invalid(format!(
+                        "expected Content-Range {expected_range}"
+                    )));
+                }
+                if let (Some(tag), Some(received)) = (etag, response.headers().get(ETAG)) {
+                    if tag != received {
+                        return Err(TransferError::Invalid(
+                            "output changed during download".into(),
+                        ));
+                    }
+                }
+                end - start + 1
+            }
+        };
+
+        let mut file = tokio::fs::OpenOptions::new()
+            .write(true)
+            .truncate(matches!(download, Download::Full(_)))
+            .open(path)
+            .await?;
+        if let Download::Range { start, .. } = download {
+            file.seek(std::io::SeekFrom::Start(start)).await?;
+        }
+        let mut writer = BufWriter::with_capacity(STREAM_BUFFER_BYTES, file);
+        let mut received = 0u64;
+
+        let result = async {
+            while let Some(chunk) = timeout(TRANSFER_IDLE_TIMEOUT, response.chunk())
+                .await
+                .map_err(|_| TransferError::Timeout)??
+            {
+                received += chunk.len() as u64;
+                // Zero means the API doesn't know the size. A range always has
+                // a known size and must never write into a neighboring range.
+                if expected > 0 && received > expected {
+                    return Err(TransferError::Invalid(format!(
+                        "received {received} bytes, expected {expected}"
+                    )));
+                }
+                writer.write_all(&chunk).await?;
+                if let Download::Full(progress) = download {
+                    progress.inc(chunk.len() as u64);
+                }
+            }
+            if received < expected {
+                return Err(TransferError::Incomplete(format!(
+                    "received {received} bytes, expected {expected}"
+                )));
+            }
+            Ok(received)
+        }
+        .await;
+        // Even a failed attempt can have an in-flight Tokio write. Finish it
+        // before another attempt reopens the same file.
+        writer.flush().await?;
+        result
     })
-    .await?;
-
-    let bytes = response
-        .bytes()
-        .await
-        .map_err(|error| download_error(error.to_string()))?;
-
-    if bytes.len() as u64 != expected_size {
-        return Err(download_error(format!(
-            "range {start}-{end} returned {} bytes, expected {expected_size}",
-            bytes.len()
-        )));
-    }
-
-    let mut file = tokio::fs::OpenOptions::new()
-        .write(true)
-        .open(target_path)
-        .await?;
-    file.seek(std::io::SeekFrom::Start(start)).await?;
-    file.write_all(&bytes).await?;
-    file.flush().await?;
-
-    Ok(expected_size)
+    .await
+    .map_err(|error| CfmpegError::Download {
+        filename: output.filename.clone(),
+        reason: match download {
+            Download::Full(_) => error.to_string(),
+            Download::Range { start, end, .. } => format!("range {start}-{end}: {error}"),
+        },
+    })
 }
 
 fn format_output_urls(remote_outputs: &[OutputFile]) -> Vec<String> {
@@ -511,7 +506,7 @@ async fn concat_progressive_batches(
         .tempfile()?;
     let manifest = batch_paths
         .iter()
-        .map(|path| format!("file '{}'\n", path.display()))
+        .map(|path| format!("file '{}'\n", path.to_string_lossy().replace('\'', "'\\''")))
         .collect::<String>();
     tokio::fs::write(manifest_file.path(), manifest).await?;
 
@@ -520,6 +515,8 @@ async fn concat_progressive_batches(
         .arg("-loglevel")
         .arg("error")
         .arg("-nostdin")
+        // A corrupt later batch can otherwise produce a successful, truncated output.
+        .arg("-xerror")
         // `-y` because the temporary file already exists, empty.
         .arg("-y")
         .arg("-f")
@@ -530,6 +527,10 @@ async fn concat_progressive_batches(
         .arg(manifest_file.path())
         .arg("-c")
         .arg("copy")
+        // The progressive planner only emits MP4. A custom download path
+        // may have no extension, or one that would select another muxer.
+        .arg("-f")
+        .arg("mp4")
         .arg(partial.path())
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
@@ -562,8 +563,8 @@ async fn concat_progressive_batches(
 #[cfg(test)]
 mod tests {
     use super::{
-        build_download_ranges, download_concurrency, download_range, format_output_urls,
-        should_parallel_download, BatchFiles,
+        build_download_ranges, download_bytes, download_concurrency, format_output_urls,
+        should_parallel_download, BatchFiles, Download,
     };
     use crate::api::OutputFile;
     use crate::error::CfmpegError;
@@ -605,7 +606,10 @@ mod tests {
 
     #[test]
     fn builds_parallel_download_ranges() {
-        assert_eq!(build_download_ranges(10, 4), vec![(0, 3), (4, 7), (8, 9)]);
+        assert_eq!(
+            build_download_ranges(10, 4).collect::<Vec<_>>(),
+            vec![(0, 3), (4, 7), (8, 9)]
+        );
     }
 
     #[test]
@@ -615,6 +619,168 @@ mod tests {
         assert_eq!(download_concurrency(128 * 1024 * 1024), 4);
         assert_eq!(download_concurrency(512 * 1024 * 1024), 6);
         assert_eq!(download_concurrency(2 * 1024 * 1024 * 1024), 8);
+    }
+
+    #[tokio::test]
+    async fn refuses_missing_duplicate_and_unknown_outputs_before_any_writes() {
+        let directory = tempfile::tempdir().unwrap();
+        let requested = ["a", "b"].map(|name| crate::parser::Output {
+            path: directory.path().join(name),
+            remote_name: name.into(),
+        });
+        let client = Client::builder().no_proxy().build().unwrap();
+        for names in [
+            vec!["a"],
+            vec!["a", "a"],
+            vec!["b", "unknown"],
+            vec!["a", "b", "c"],
+        ] {
+            let listing = names
+                .into_iter()
+                .map(|name| OutputFile {
+                    filename: name.into(),
+                    download_url: String::new(),
+                    size_bytes: 1,
+                })
+                .collect::<Vec<_>>();
+            let error = super::download_outputs(&client, &listing, &requested, Overwrite::Allowed)
+                .await
+                .unwrap_err();
+            assert!(matches!(error, CfmpegError::Protocol(_)));
+            assert_eq!(std::fs::read_dir(directory.path()).unwrap().count(), 0);
+        }
+    }
+
+    #[tokio::test]
+    async fn refuses_duplicate_batch_indices_before_downloading() {
+        let listing = serde_json::from_value(serde_json::json!({
+            "delivery_mode": "progressive_batches",
+            "batches": [
+                {"filename": "a", "index": 0, "download_url": "", "size_bytes": 1},
+                {"filename": "b", "index": 0, "download_url": "", "size_bytes": 1}
+            ]
+        }))
+        .unwrap();
+        let mut files = BatchFiles::new().unwrap();
+        let error = files
+            .download_listing(&Client::new(), listing)
+            .await
+            .unwrap_err();
+        assert!(matches!(error, CfmpegError::Protocol(message) if message.contains("duplicate")));
+        assert!(files.downloaded.is_empty());
+    }
+
+    #[tokio::test]
+    async fn full_download_recovers_from_503_and_short_body() {
+        let (url, server) = crate::transfer::mock_storage(vec![
+            "503 Unavailable\r\nContent-Length: 0\r\n\r\n",
+            "200 OK\r\nContent-Length: 3\r\n\r\nbad",
+            "200 OK\r\nContent-Length: 5\r\n\r\nright",
+        ])
+        .await;
+        let output = OutputFile {
+            filename: "out".into(),
+            download_url: url,
+            size_bytes: 5,
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("out");
+        let client = Client::builder().no_proxy().build().unwrap();
+        super::download_file(&client, &output, &target, Overwrite::Never)
+            .await
+            .unwrap();
+        assert_eq!(server.await.unwrap().len(), 3);
+        assert_eq!(std::fs::read(target).unwrap(), b"right");
+    }
+
+    #[tokio::test]
+    async fn full_download_limits_attempts_and_preserves_existing_output() {
+        let (url, server) =
+            crate::transfer::mock_storage(vec!["200 OK\r\nContent-Length: 5\r\n\r\nbad"; 3]).await;
+        let output = OutputFile {
+            filename: "out".into(),
+            download_url: url,
+            size_bytes: 5,
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("out");
+        std::fs::write(&target, b"original").unwrap();
+        let client = Client::builder().no_proxy().build().unwrap();
+        let error = super::download_file(&client, &output, &target, Overwrite::Allowed)
+            .await
+            .unwrap_err();
+        assert!(matches!(error, CfmpegError::Download { .. }));
+        assert_eq!(server.await.unwrap().len(), 3);
+        assert_eq!(std::fs::read(target).unwrap(), b"original");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    #[tokio::test]
+    async fn range_retries_a_broken_body_and_rejects_incorrect_offsets() {
+        let (url, server) = crate::transfer::mock_storage(vec![
+            "206 Partial Content\r\nContent-Range: bytes 1-3/5\r\nContent-Length: 3\r\n\r\nx",
+            "206 Partial Content\r\nContent-Range: bytes 1-3/5\r\nContent-Length: 3\r\n\r\nabc",
+            "206 Partial Content\r\nContent-Range: bytes 2-4/5\r\nContent-Length: 3\r\n\r\nbad",
+        ])
+        .await;
+        let output = OutputFile {
+            filename: "out".into(),
+            download_url: url,
+            size_bytes: 5,
+        };
+        let target = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(target.path(), b"12345").unwrap();
+        let client = Client::builder().no_proxy().build().unwrap();
+        let range = Download::Range {
+            start: 1,
+            end: 3,
+            etag: None,
+        };
+        assert_eq!(
+            download_bytes(&client, &output, target.path(), range)
+                .await
+                .unwrap(),
+            3
+        );
+        let error = download_bytes(&client, &output, target.path(), range)
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("Content-Range"), "{error}");
+        assert_eq!(std::fs::read(target.path()).unwrap(), b"1abc5");
+        assert_eq!(server.await.unwrap().len(), 3);
+    }
+
+    #[tokio::test]
+    async fn a_changed_etag_or_oversized_range_cannot_overwrite_adjacent_bytes() {
+        let (url, server) = crate::transfer::mock_storage(vec![
+            "206 Partial Content\r\nContent-Range: bytes 1-3/5\r\nETag: \"new\"\r\nContent-Length: 3\r\n\r\nxyz",
+            "206 Partial Content\r\nContent-Range: bytes 1-3/5\r\nContent-Length: 4\r\n\r\nabcd",
+        ]).await;
+        let output = OutputFile {
+            filename: "out".into(),
+            download_url: url,
+            size_bytes: 5,
+        };
+        let target = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(target.path(), b"12345").unwrap();
+        let client = Client::builder().no_proxy().build().unwrap();
+        let etag = reqwest::header::HeaderValue::from_static("\"old\"");
+        let range = Download::Range {
+            start: 1,
+            end: 3,
+            etag: Some(&etag),
+        };
+        for expected in ["changed", "expected 3"] {
+            let error = download_bytes(&client, &output, target.path(), range)
+                .await
+                .unwrap_err();
+            assert!(error.to_string().contains(expected), "{error}");
+        }
+        let written = std::fs::read(target.path()).unwrap();
+        assert_eq!((written[0], written[4], written.len()), (b'1', b'5', 5));
+        for (headers, _) in server.await.unwrap() {
+            assert!(headers.to_lowercase().contains("if-match: \"old\""));
+        }
     }
 
     #[tokio::test]
@@ -696,13 +862,25 @@ mod tests {
         let midpoint = 2_500_000u64;
 
         let (first, second) = tokio::try_join!(
-            download_range(&client, &remote_output, &target, 0, midpoint - 1),
-            download_range(
+            download_bytes(
                 &client,
                 &remote_output,
                 &target,
-                midpoint,
-                total_size as u64 - 1,
+                Download::Range {
+                    start: 0,
+                    end: midpoint - 1,
+                    etag: None
+                }
+            ),
+            download_bytes(
+                &client,
+                &remote_output,
+                &target,
+                Download::Range {
+                    start: midpoint,
+                    end: total_size as u64 - 1,
+                    etag: None
+                },
             ),
         )
         .expect("parallel ranges");
@@ -802,5 +980,51 @@ mod tests {
 
         assert_eq!(fs::read(&target).expect("read output"), b"joined");
         assert_eq!(entries(), ["out.mp4"]);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    #[ignore = "requires ffmpeg on PATH with lavfi and the mpeg4 encoder"]
+    async fn a_corrupt_later_batch_never_replaces_the_complete_mp4() {
+        let ffmpeg = Path::new("ffmpeg");
+        let temp = tempfile::Builder::new()
+            .prefix("cfmpeg-user's dir")
+            .tempdir()
+            .unwrap();
+        let segmented = temp.path().join("source.mp4");
+        let result = tokio::process::Command::new(ffmpeg)
+            .args([
+                "-v",
+                "error",
+                "-nostdin",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=black:s=32x32:d=0.2",
+                "-c:v",
+                "mpeg4",
+            ])
+            .arg(&segmented)
+            .output()
+            .await
+            .unwrap();
+        assert!(result.status.success(), "{:?}", result);
+        let target = temp.path().join("no-extension");
+        concat_progressive_batches(
+            ffmpeg,
+            &[segmented.clone(), segmented.clone()],
+            &target,
+            Overwrite::Never,
+        )
+        .await
+        .unwrap();
+        let joined = fs::read(&target).unwrap();
+        assert!(joined.len() as u64 > fs::metadata(&segmented).unwrap().len());
+        let invalid = temp.path().join("broken.mp4");
+        fs::write(&invalid, b"truncated").unwrap();
+        concat_progressive_batches(ffmpeg, &[segmented, invalid], &target, Overwrite::Allowed)
+            .await
+            .expect_err("ffmpeg unexpectedly committed a partial file");
+        assert_eq!(fs::read(target).unwrap(), joined);
     }
 }

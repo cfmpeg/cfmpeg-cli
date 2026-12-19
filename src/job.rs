@@ -1,6 +1,8 @@
 //! Remote job lifetime, cancellation, and progress reporting.
 
-use crate::api::{ApiClient, JobOutputResponse, JobProgress, JobState, ProgressEvent};
+use crate::api::{
+    is_transient_api_error, ApiClient, JobOutputResponse, JobProgress, JobState, ProgressEvent,
+};
 use crate::error::{CfmpegError, Result};
 use crate::interrupt::Interrupts;
 use console::style;
@@ -38,8 +40,9 @@ pub async fn run_remote_work<T>(
         tokio::pin!(work);
 
         tokio::select! {
-            result = &mut work => result,
+            biased;
             interrupt = interrupts.next() => Err(CfmpegError::Interrupted(interrupt)),
+            result = &mut work => result,
         }
     };
 
@@ -48,7 +51,14 @@ pub async fn run_remote_work<T>(
         Err(_) => !completed.get(),
     };
     if still_running {
-        cancel_remote_job(api, job_id, interrupts).await;
+        // Cleanup failures are reported separately. Preserve the original
+        // error or the first signal if cancellation itself was interrupted.
+        let cancellation = cancel_remote_job(api, job_id, interrupts).await;
+        match (&outcome, cancellation) {
+            (Err(CfmpegError::Interrupted(_)), _) => {}
+            (_, Err(error @ CfmpegError::Interrupted(_))) => return Err(error),
+            _ => {}
+        }
     }
 
     outcome
@@ -75,31 +85,40 @@ pub async fn wait_with_progressive_download(
 
 /// Asks the server to cancel `job_id` and reports the outcome in one line on
 /// stderr. A second interrupt gives up on the request.
-pub async fn cancel_remote_job(api: &ApiClient, job_id: &str, interrupts: &mut Interrupts) {
+pub async fn cancel_remote_job(
+    api: &ApiClient,
+    job_id: &str,
+    interrupts: &mut Interrupts,
+) -> Result<()> {
     let warning = style("warning:").yellow().bold();
     let manually = format!("cancel it with `cfmpeg cancel {job_id}`");
 
-    let notice = tokio::select! {
-        result = api.cancel_job(job_id) => match result {
-            Ok(_) => format!("{} cancelled remote job {job_id}", style("->").cyan()),
-            // The server answers 409 for a job that has already finished.
-            Err(CfmpegError::Api { status: 409, message, .. }) => format!(
-                "{} remote job {job_id} had already finished; nothing to cancel ({message})",
-                style("->").cyan()
-            ),
-            Err(error) => {
-                format!("{warning} could not cancel remote job {job_id} ({error}); {manually}")
-            }
-        },
-        _ = interrupts.next() => format!(
-            "{warning} interrupted before remote job {job_id} was cancelled; {manually}"
-        ),
+    let result = tokio::select! {
+        biased;
+        interrupt = interrupts.next() => Err(CfmpegError::Interrupted(interrupt)),
+        result = api.cancel_job(job_id) => result,
     };
-
-    eprintln!("  {notice}");
+    match &result {
+        Ok(_) => eprintln!("  {} cancelled remote job {job_id}", style("->").cyan()),
+        Err(CfmpegError::Interrupted(_)) => eprintln!(
+            "  {warning} interrupted before remote job {job_id} was cancelled; {manually}"
+        ),
+        Err(CfmpegError::Api {
+            status: 409,
+            message,
+            ..
+        }) => eprintln!(
+            "  {} remote job {job_id} had already finished; nothing to cancel ({message})",
+            style("->").cyan()
+        ),
+        Err(error) => {
+            eprintln!("  {warning} could not cancel remote job {job_id} ({error}); {manually}")
+        }
+    }
+    result.map(|_| ())
 }
 
-fn terminal_result(state: &JobState, error: Option<String>) -> Option<Result<()>> {
+pub(crate) fn terminal_result(state: &JobState, error: Option<String>) -> Option<Result<()>> {
     match state {
         JobState::Completed => Some(Ok(())),
         JobState::Failed => Some(Err(CfmpegError::JobFailed(
@@ -126,35 +145,21 @@ pub async fn wait_for_completion(
     );
     progress.set_message("starting");
 
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(timeout_seconds);
-
-    if api.should_stream_progress() {
-        if let Some(result) = stream_progress(
-            api,
-            http_client,
-            job_id,
-            &progress,
-            deadline,
-            timeout_seconds,
-        )
-        .await
-        {
-            if result.is_ok() {
-                progress.finish_with_message("done");
+    // One deadline covers streaming, the transition to polling, each
+    // in-flight request and all backoff sleeps.
+    let wait = async {
+        if api.should_stream_progress() {
+            if let Some(result) = stream_progress(api, http_client, job_id, &progress).await {
+                return result;
             }
-            return result;
         }
-    }
-
-    poll_progress(api, job_id, &progress, deadline, timeout_seconds).await
-}
-
-fn should_retry_poll_error(error: &CfmpegError) -> bool {
-    match error {
-        CfmpegError::Http(_) | CfmpegError::ApiUnreachable(_) => true,
-        CfmpegError::Api { status, .. } => *status == 429 || *status >= 500,
-        _ => false,
-    }
+        poll_progress(api, job_id, &progress).await
+    };
+    let output = tokio::time::timeout(Duration::from_secs(timeout_seconds), wait)
+        .await
+        .map_err(|_| CfmpegError::JobTimeout(timeout_seconds))??;
+    progress.finish_with_message("done");
+    Ok(output)
 }
 
 async fn stream_progress(
@@ -162,30 +167,23 @@ async fn stream_progress(
     http_client: &Client,
     job_id: &str,
     progress: &ProgressBar,
-    deadline: tokio::time::Instant,
-    timeout_seconds: u64,
 ) -> Option<Result<Option<JobOutputResponse>>> {
     let request = api.progress_request(http_client, job_id);
     let mut events = EventSource::new(request).ok()?;
 
     loop {
-        if tokio::time::Instant::now() > deadline {
-            return Some(Err(CfmpegError::JobTimeout(timeout_seconds)));
-        }
-
-        match tokio::time::timeout_at(deadline, events.next()).await {
-            Err(_) => return Some(Err(CfmpegError::JobTimeout(timeout_seconds))),
-            Ok(Some(Ok(Event::Message(message)))) => {
-                if let Ok(event) = serde_json::from_str::<ProgressEvent>(&message.data) {
-                    update_progress_bar(progress, &event.progress);
-
-                    if let Some(result) = terminal_result(&event.status, event.error) {
-                        return Some(result.map(|()| event.output));
-                    }
-                }
+        // Switch to status requests if the stream stalls or becomes unreadable.
+        let Ok(Some(Ok(event))) =
+            tokio::time::timeout(Duration::from_secs(30), events.next()).await
+        else {
+            return None;
+        };
+        if let Event::Message(message) = event {
+            let event = serde_json::from_str::<ProgressEvent>(&message.data).ok()?;
+            update_progress_bar(progress, &event.progress);
+            if let Some(result) = terminal_result(&event.status, event.error) {
+                return Some(result.map(|()| event.output));
             }
-            Ok(Some(Ok(Event::Open))) => {}
-            Ok(Some(Err(_))) | Ok(None) => return None,
         }
     }
 }
@@ -194,17 +192,11 @@ async fn poll_progress(
     api: &ApiClient,
     job_id: &str,
     progress: &ProgressBar,
-    deadline: tokio::time::Instant,
-    timeout_seconds: u64,
 ) -> Result<Option<JobOutputResponse>> {
     let mut transient_errors = 0u8;
     let mut poll_attempt: usize = 0;
 
     loop {
-        if tokio::time::Instant::now() > deadline {
-            return Err(CfmpegError::JobTimeout(timeout_seconds));
-        }
-
         let delay =
             Duration::from_millis(POLL_BACKOFF_MS[poll_attempt.min(POLL_BACKOFF_MS.len() - 1)]);
         poll_attempt = poll_attempt.saturating_add(1);
@@ -214,7 +206,7 @@ async fn poll_progress(
                 transient_errors = 0;
                 status
             }
-            Err(error) if should_retry_poll_error(&error) => {
+            Err(error) if is_transient_api_error(&error) => {
                 transient_errors = transient_errors.saturating_add(1);
 
                 if transient_errors >= MAX_TRANSIENT_POLL_ERRORS {
@@ -231,9 +223,6 @@ async fn poll_progress(
         };
 
         if let Some(result) = terminal_result(&status.status, status.error) {
-            if result.is_ok() {
-                progress.set_position(100);
-            }
             return result.map(|()| status.output);
         }
 
@@ -280,7 +269,7 @@ fn update_progress_bar(progress: &ProgressBar, job_progress: &JobProgress) {
 
 #[cfg(test)]
 mod tests {
-    use super::{should_retry_poll_error, terminal_result, wait_with_progressive_download};
+    use super::{is_transient_api_error, terminal_result, wait_with_progressive_download};
     use crate::api::JobState;
     use crate::error::CfmpegError;
     use tokio::sync::oneshot;
@@ -375,7 +364,7 @@ mod tests {
             message: "upstream unavailable".to_string(),
         };
 
-        assert!(should_retry_poll_error(&error));
+        assert!(is_transient_api_error(&error));
     }
 
     #[test]
@@ -386,6 +375,6 @@ mod tests {
             message: "missing".to_string(),
         };
 
-        assert!(!should_retry_poll_error(&error));
+        assert!(!is_transient_api_error(&error));
     }
 }

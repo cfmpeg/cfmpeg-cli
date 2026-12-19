@@ -2,14 +2,14 @@
 
 use crate::api::{CompletedMultipartPart, UploadMethod, UploadTarget};
 use crate::error::{CfmpegError, Result};
-use crate::transfer::{file_name_or, retry_with_backoff, signed_put, transfer_progress_bar};
-use futures::stream::{self, StreamExt};
+use crate::transfer::{
+    file_name_or, put_bytes, signed_put, transfer_progress_bar, TRANSFER_IDLE_TIMEOUT,
+};
+use futures::stream::{self, StreamExt, TryStreamExt};
 use indicatif::ProgressBar;
-use reqwest::header::{HeaderMap, CONTENT_LENGTH, ETAG};
+use reqwest::header::{HeaderMap, ETAG};
 use reqwest::Client;
 use std::path::Path;
-use tokio::io::{AsyncReadExt, AsyncSeekExt};
-use tokio_util::io::ReaderStream;
 
 const MIN_CONCURRENT_UPLOADS: usize = 6;
 const MAX_CONCURRENT_UPLOADS: usize = 24;
@@ -19,7 +19,8 @@ pub async fn upload_file(
     file_path: &Path,
     target: &UploadTarget,
 ) -> Result<Vec<CompletedMultipartPart>> {
-    let file_size = std::fs::metadata(file_path)?.len();
+    let original = tokio::fs::metadata(file_path).await?;
+    let file_size = original.len();
     let filename = file_name_or(file_path, "input");
 
     let progress = transfer_progress_bar(
@@ -32,13 +33,48 @@ pub async fn upload_file(
         },
     );
 
-    let upload_result = if should_use_multipart(target) {
-        multipart_upload(client, file_path, file_size, target, &progress).await
-    } else {
-        direct_upload(client, file_path, target, &progress)
-            .await
-            .map(|()| Vec::new())
-    };
+    let upload_result = async {
+        let parts = match target.method {
+            UploadMethod::Unknown => {
+                return Err(CfmpegError::Protocol("unknown upload method".into()))
+            }
+            UploadMethod::Multipart => {
+                multipart_upload(client, file_path, file_size, target, &progress).await?
+            }
+            UploadMethod::Direct => {
+                if target.part_size != 0 && target.part_size != file_size {
+                    return Err(CfmpegError::Upload {
+                        filename: file_path.display().to_string(),
+                        reason: "input size changed after the upload was planned".into(),
+                    });
+                }
+                put_bytes(file_path, 0, file_size, TRANSFER_IDLE_TIMEOUT, || {
+                    signed_put(
+                        client,
+                        &target.upload_url,
+                        &target.headers,
+                        "application/octet-stream",
+                    )
+                })
+                .await
+                .map_err(|error| CfmpegError::Upload {
+                    filename: file_path.display().to_string(),
+                    reason: error.to_string(),
+                })?;
+                progress.set_position(file_size);
+                Vec::new()
+            }
+        };
+        let current = tokio::fs::metadata(file_path).await?;
+        if current.len() != file_size || current.modified().ok() != original.modified().ok() {
+            return Err(CfmpegError::Upload {
+                filename: file_path.display().to_string(),
+                reason: "input changed during upload".into(),
+            });
+        }
+        Ok(parts)
+    }
+    .await;
 
     match upload_result {
         Ok(parts) => {
@@ -52,50 +88,6 @@ pub async fn upload_file(
     }
 }
 
-fn should_use_multipart(target: &UploadTarget) -> bool {
-    target.method == UploadMethod::Multipart && !target.part_urls.is_empty()
-}
-
-async fn direct_upload(
-    client: &Client,
-    file_path: &Path,
-    target: &UploadTarget,
-    progress: &ProgressBar,
-) -> Result<()> {
-    let data_len = tokio::fs::metadata(file_path).await?.len();
-    let file = tokio::fs::File::open(file_path).await?;
-    let body = reqwest::Body::wrap_stream(ReaderStream::with_capacity(
-        file,
-        crate::transfer::STREAM_BUFFER_BYTES,
-    ));
-
-    let response = signed_put(
-        client,
-        &target.upload_url,
-        &target.headers,
-        "application/octet-stream",
-    )
-    .header(CONTENT_LENGTH, data_len.to_string())
-    .body(body)
-    .send()
-    .await
-    .map_err(|error| CfmpegError::Upload {
-        filename: file_path.display().to_string(),
-        reason: error.to_string(),
-    })?;
-
-    if !response.status().is_success() {
-        return Err(CfmpegError::Upload {
-            filename: file_path.display().to_string(),
-            reason: format!("unexpected status {}", response.status()),
-        });
-    }
-
-    progress.set_position(data_len);
-
-    Ok(())
-}
-
 async fn multipart_upload(
     client: &Client,
     file_path: &Path,
@@ -103,93 +95,44 @@ async fn multipart_upload(
     target: &UploadTarget,
     progress: &ProgressBar,
 ) -> Result<Vec<CompletedMultipartPart>> {
-    let part_size = target.part_size as usize;
-    let concurrency = multipart_upload_concurrency(target.part_urls.len(), file_size);
-
-    let results: Vec<Result<CompletedMultipartPart>> =
-        stream::iter(target.part_urls.iter().enumerate())
-            .map(|(part_index, part_url)| async move {
-                let chunk = read_chunk(file_path, file_size, part_index, part_size).await?;
-                let chunk_size = chunk.len() as u64;
-                let part_number = part_index + 1;
-                let upload_error = |reason: String| CfmpegError::Upload {
-                    filename: file_path.display().to_string(),
-                    reason,
-                };
-
-                let response = retry_with_backoff(|| async {
-                    let response = client
-                        .put(part_url)
-                        .header("Content-Type", "application/octet-stream")
-                        .body(chunk.clone())
-                        .send()
-                        .await
-                        .map_err(|error| {
-                            upload_error(format!("part {part_number} failed: {error}"))
-                        })?;
-
-                    if !response.status().is_success() {
-                        return Err(upload_error(format!(
-                            "part {part_number} failed with status {}",
-                            response.status()
-                        )));
-                    }
-
-                    Ok(response)
-                })
-                .await?;
-
-                let etag = extract_multipart_etag(response.headers()).ok_or_else(|| {
-                    upload_error(format!(
-                        "part {part_number} succeeded without an ETag header"
-                    ))
-                })?;
-                progress.inc(chunk_size);
-
-                Ok(CompletedMultipartPart {
-                    part_number: part_number as u32,
-                    etag,
-                })
-            })
-            .buffer_unordered(concurrency)
-            .collect()
-            .await;
-
-    let mut completed_parts = results.into_iter().collect::<Result<Vec<_>>>()?;
-    completed_parts.sort();
-
-    Ok(completed_parts)
-}
-
-async fn read_chunk(
-    file_path: &Path,
-    file_size: u64,
-    part_index: usize,
-    part_size: usize,
-) -> Result<Vec<u8>> {
-    let mut file = tokio::fs::File::open(file_path).await?;
-    let start = (part_index * part_size) as u64;
-    let chunk_size = chunk_size_for_part(file_size, part_index, part_size)?;
-
-    file.seek(std::io::SeekFrom::Start(start)).await?;
-
-    let mut chunk = vec![0; chunk_size];
-    file.read_exact(&mut chunk).await?;
-
-    Ok(chunk)
-}
-
-fn chunk_size_for_part(file_size: u64, part_index: usize, part_size: usize) -> Result<usize> {
-    let start = (part_index * part_size) as u64;
-
-    if start >= file_size {
-        return Err(CfmpegError::Upload {
-            filename: "input".to_string(),
-            reason: format!("part {} starts past end of file", part_index + 1),
-        });
+    let part_size = target.part_size;
+    let count = target.part_urls.len();
+    if part_size == 0
+        || count == 0
+        || file_size.div_ceil(part_size) != count as u64
+        || u32::try_from(count).is_err()
+    {
+        return Err(CfmpegError::Protocol(format!(
+            "invalid multipart plan for {file_size} bytes: {count} parts of {part_size} bytes"
+        )));
     }
 
-    Ok(((file_size - start) as usize).min(part_size))
+    let mut completed_parts: Vec<_> = stream::iter((1u32..).zip(&target.part_urls))
+        .map(|(part_number, url)| async move {
+            // The validated count guarantees every start is below file_size.
+            let start = u64::from(part_number - 1) * part_size;
+            let length = part_size.min(file_size - start);
+            let upload_error = |reason: String| CfmpegError::Upload {
+                filename: file_path.display().to_string(),
+                reason: format!("part {part_number} failed: {reason}"),
+            };
+            let response = put_bytes(file_path, start, length, TRANSFER_IDLE_TIMEOUT, || {
+                client
+                    .put(url)
+                    .header("Content-Type", "application/octet-stream")
+            })
+            .await
+            .map_err(|error| upload_error(error.to_string()))?;
+            let etag = extract_multipart_etag(response.headers())
+                .ok_or_else(|| upload_error("missing ETag header".into()))?;
+            progress.inc(length);
+            Ok::<_, CfmpegError>(CompletedMultipartPart { part_number, etag })
+        })
+        .buffer_unordered(multipart_upload_concurrency(count, file_size))
+        .try_collect()
+        .await?;
+    completed_parts.sort();
+    Ok(completed_parts)
 }
 
 fn multipart_upload_concurrency(part_count: usize, file_size: u64) -> usize {
@@ -210,12 +153,13 @@ fn extract_multipart_etag(headers: &HeaderMap) -> Option<String> {
     headers
         .get(ETAG)
         .and_then(|value| value.to_str().ok())
+        .filter(|tag| !tag.trim().is_empty())
         .map(str::to_owned)
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{chunk_size_for_part, extract_multipart_etag, multipart_upload_concurrency};
+    use super::*;
     use reqwest::header::{HeaderMap, HeaderValue, ETAG};
 
     #[test]
@@ -236,20 +180,107 @@ mod tests {
         assert_eq!(extract_multipart_etag(&headers), None);
     }
 
-    #[test]
-    fn computes_full_chunk_sizes_for_non_final_parts() {
+    fn target(url: String) -> UploadTarget {
+        UploadTarget {
+            file_id: 1,
+            filename: "input".into(),
+            method: UploadMethod::Direct,
+            upload_url: url,
+            part_size: 0,
+            part_urls: Vec::new(),
+            headers: Default::default(),
+        }
+    }
+
+    #[tokio::test]
+    async fn direct_upload_replays_the_whole_body_on_transient_failure() {
+        let (url, server) = crate::transfer::mock_storage(vec![
+            "503 Unavailable\r\nContent-Length: 0\r\n\r\n",
+            "200 OK\r\nContent-Length: 0\r\n\r\n",
+        ])
+        .await;
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let bytes = vec![42; crate::transfer::STREAM_BUFFER_BYTES + 1];
+        std::fs::write(file.path(), &bytes).unwrap();
+        let client = Client::builder().no_proxy().build().unwrap();
+        let parts = upload_file(&client, file.path(), &target(url))
+            .await
+            .unwrap();
+        assert!(parts.is_empty());
+        let requests = server.await.unwrap();
+        assert_eq!(requests.len(), 2);
+        for (headers, body) in requests {
+            assert!(headers.starts_with("PUT / HTTP/1.1"));
+            assert_eq!(body, bytes);
+        }
+    }
+
+    #[tokio::test]
+    async fn multipart_retries_only_the_failed_range_and_orders_etags() {
+        let (url, server) = crate::transfer::mock_storage(vec![
+            "503 Unavailable\r\nContent-Length: 0\r\n\r\n",
+            "200 OK\r\nETag: first-success\r\nContent-Length: 0\r\n\r\n",
+            "200 OK\r\nETag: retry\r\nContent-Length: 0\r\n\r\n",
+        ])
+        .await;
+        let file = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(file.path(), b"abcdefg").unwrap();
+        let target = UploadTarget {
+            method: UploadMethod::Multipart,
+            part_urls: vec![format!("{url}/1"), format!("{url}/2")],
+            part_size: 4,
+            ..target(String::new())
+        };
+        let client = Client::builder().no_proxy().build().unwrap();
+        let parts = upload_file(&client, file.path(), &target).await.unwrap();
+        let requests = server.await.unwrap();
+        assert_eq!(requests[0].0.lines().next(), requests[2].0.lines().next());
+        assert_eq!(requests[0].1, requests[2].1);
+        assert_ne!(requests[0].1, requests[1].1);
+        for (headers, body) in &requests {
+            let expected: &[u8] = if headers.starts_with("PUT /1 ") {
+                b"abcd"
+            } else {
+                b"efg"
+            };
+            assert_eq!(body, expected);
+        }
+        let mut tags = ["retry", "first-success"];
+        if requests[0].0.starts_with("PUT /2 ") {
+            tags.reverse();
+        }
         assert_eq!(
-            chunk_size_for_part(25 * 1024 * 1024, 0, 10 * 1024 * 1024).unwrap(),
-            10 * 1024 * 1024
+            parts,
+            [
+                CompletedMultipartPart {
+                    part_number: 1,
+                    etag: tags[0].into()
+                },
+                CompletedMultipartPart {
+                    part_number: 2,
+                    etag: tags[1].into()
+                },
+            ]
         );
-        assert_eq!(
-            chunk_size_for_part(25 * 1024 * 1024, 1, 10 * 1024 * 1024).unwrap(),
-            10 * 1024 * 1024
-        );
-        assert_eq!(
-            chunk_size_for_part(25 * 1024 * 1024, 2, 10 * 1024 * 1024).unwrap(),
-            5 * 1024 * 1024
-        );
+    }
+
+    #[tokio::test]
+    async fn invalid_multipart_plans_fail_before_upload() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(file.path(), b"abcdefg").unwrap();
+        let client = Client::builder().no_proxy().build().unwrap();
+        for (size, count) in [(0, 2), (4, 0), (4, 1), (4, 3), (u64::MAX, 2)] {
+            let target = UploadTarget {
+                method: UploadMethod::Multipart,
+                part_size: size,
+                part_urls: vec![String::new(); count],
+                ..target(String::new())
+            };
+            assert!(matches!(
+                upload_file(&client, file.path(), &target).await,
+                Err(CfmpegError::Protocol(_))
+            ));
+        }
     }
 
     #[test]

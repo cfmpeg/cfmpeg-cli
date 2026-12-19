@@ -1,4 +1,5 @@
 use crate::error::{CfmpegError, Result};
+use crate::ffmpeg_options::{self, OptionSyntax};
 use crate::parser::Overwrite;
 use crate::remote::{
     parse_cpu_cores, parse_memory_mb, parse_profile, parse_timeout_seconds, RemoteExecutionOptions,
@@ -80,7 +81,7 @@ fn help_text(topic: HelpTopic) -> &'static str {
             "    cloud execution is unavailable (no API key, API unreachable, insufficient balance).\n",
             "  - Use `--remote` to require cloud execution even when fallback is enabled in the config.\n",
             "  - Ctrl-C cancels the remote job. Outputs are written atomically; `-n` never overwrites.\n",
-            "  - Use `--no-download` to leave completed outputs in cloud storage and print signed URLs instead.\n",
+            "  - `--no-download` requires cloud execution and prints signed URLs without writing local files.\n",
             "  - Use `--cf-*` flags to request remote execution resources without changing ffmpeg arguments.\n",
             "  - Use `cfmpeg --help` or `cfmpeg help` for CLI help.\n",
             "\n",
@@ -163,7 +164,7 @@ pub fn parse_args(raw_args: Vec<String>) -> Result<Command> {
         "config" => parse_config(&raw_args[1..]),
         "help" => parse_help(&raw_args[1..]),
         "usage" => parse_usage(&raw_args[1..]),
-        "version" if raw_args.len() == 1 => Ok(Command::Version),
+        "version" | "--version" if raw_args.len() == 1 => Ok(Command::Version),
         "version" => Err(CfmpegError::ParseError(
             "command does not accept additional arguments".to_string(),
         )),
@@ -334,107 +335,87 @@ fn parse_passthrough(raw_args: Vec<String>) -> Result<Command> {
     let mut no_download = false;
     let mut force_remote = false;
     let mut allow_fallback = false;
-    let mut show_version = false;
-    let mut ffmpeg_args = Vec::new();
+    let mut ffmpeg_args = Vec::with_capacity(raw_args.len());
     let mut remote = RemoteExecutionOptions::default();
-    let mut index = 0usize;
+    let mut args = raw_args.into_iter();
 
-    while index < raw_args.len() {
-        let arg = &raw_args[index];
+    while let Some(arg) = args.next() {
         match arg.as_str() {
             "--local" => force_local = true,
             "--remote" => force_remote = true,
             "--allow-fallback" => allow_fallback = true,
             "--no-download" => no_download = true,
-            "--version" => show_version = true,
-            _ if arg.starts_with("--cf-profile=") => {
-                remote.profile = Some(parse_profile(value_after_equals(arg, "--cf-profile"))?);
-            }
-            "--cf-profile" => {
-                index += 1;
-                remote.profile = Some(parse_profile(value_after_flag(
-                    &raw_args,
-                    index,
-                    "--cf-profile",
-                )?)?);
-            }
-            _ if arg.starts_with("--cf-cpu=") => {
-                remote.cpu = Some(parse_cpu_cores(value_after_equals(arg, "--cf-cpu"))?);
-            }
-            "--cf-cpu" => {
-                index += 1;
-                remote.cpu = Some(parse_cpu_cores(value_after_flag(
-                    &raw_args, index, "--cf-cpu",
-                )?)?);
-            }
-            _ if arg.starts_with("--cf-memory=") => {
-                remote.memory_mb = Some(parse_memory_mb(value_after_equals(arg, "--cf-memory"))?);
-            }
-            "--cf-memory" => {
-                index += 1;
-                remote.memory_mb = Some(parse_memory_mb(value_after_flag(
-                    &raw_args,
-                    index,
-                    "--cf-memory",
-                )?)?);
-            }
-            _ if arg.starts_with("--cf-gpu=") || arg == "--cf-gpu" => {
+            "--version" => {
                 return Err(CfmpegError::ParseError(
-                    "GPU execution is not currently available; remove `--cf-gpu` and use `--cf-profile highcpu` instead".to_string(),
+                    "--version must be used on its own".to_string(),
                 ));
             }
-            _ if arg.starts_with("--cf-timeout=") => {
-                remote.timeout_seconds = Some(parse_timeout_seconds(value_after_equals(
-                    arg,
-                    "--cf-timeout",
-                ))?);
-            }
-            "--cf-timeout" => {
-                index += 1;
-                remote.timeout_seconds = Some(parse_timeout_seconds(value_after_flag(
-                    &raw_args,
-                    index,
-                    "--cf-timeout",
-                )?)?);
-            }
             _ if arg.starts_with("--cf-") => {
-                return Err(CfmpegError::ParseError(match suggested_cfmpeg_flag(arg) {
-                    Some(suggestion) => format!(
-                        "unknown remote execution flag: {arg}; did you mean `{suggestion}`?"
-                    ),
-                    None => format!("unknown remote execution flag: {arg}"),
-                }));
+                let (flag, inline) = arg
+                    .split_once('=')
+                    .map_or((arg.as_str(), None), |(flag, value)| (flag, Some(value)));
+                let mut value = || {
+                    inline
+                        .map(str::to_owned)
+                        .or_else(|| args.next())
+                        .ok_or_else(|| CfmpegError::ParseError(format!("{flag} requires a value")))
+                };
+                match flag {
+                    "--cf-profile" => remote.profile = Some(parse_profile(&value()?)?),
+                    "--cf-cpu" => remote.cpu = Some(parse_cpu_cores(&value()?)?),
+                    "--cf-memory" => remote.memory_mb = Some(parse_memory_mb(&value()?)?),
+                    "--cf-timeout" => remote.timeout_seconds = Some(parse_timeout_seconds(&value()?)?),
+                    "--cf-gpu" => return Err(CfmpegError::ParseError(
+                        "GPU execution is not currently available; remove `--cf-gpu` and use `--cf-profile highcpu` instead".to_string(),
+                    )),
+                    _ => return Err(CfmpegError::ParseError(match suggested_cfmpeg_flag(&arg) {
+                        Some(suggestion) => format!(
+                            "unknown remote execution flag: {arg}; did you mean `{suggestion}`?"
+                        ),
+                        None => format!("unknown remote execution flag: {arg}"),
+                    })),
+                }
             }
-            _ if arg.starts_with("--") => {
-                if let Some(suggestion) = suggested_cfmpeg_flag(arg) {
+            _ if arg.starts_with("--") && arg != "--" => {
+                if let Some(suggestion) = suggested_cfmpeg_flag(&arg) {
                     return Err(CfmpegError::ParseError(format!(
                         "unknown cfmpeg flag: {arg}; did you mean `{suggestion}`?"
                     )));
                 }
 
-                ffmpeg_args.push(arg.clone());
+                ffmpeg_args.push(arg);
             }
-            _ => ffmpeg_args.push(arg.clone()),
+            _ => {
+                // FFmpeg owns the token after --, -i or a valued option, even
+                // when it looks exactly like a cfmpeg flag.
+                let takes_value = matches!(arg.as_str(), "--" | "-i")
+                    || ffmpeg_options::classify(&arg).is_some_and(|option| {
+                        matches!(
+                            option.syntax,
+                            OptionSyntax::Value | OptionSyntax::ValueFromFile
+                        )
+                    });
+                ffmpeg_args.push(arg);
+                if takes_value {
+                    ffmpeg_args.extend(args.next());
+                }
+            }
         }
-
-        index += 1;
-    }
-
-    if show_version {
-        if force_local || force_remote || allow_fallback || no_download || !ffmpeg_args.is_empty() {
-            return Err(CfmpegError::ParseError(
-                "--version must be used on its own".to_string(),
-            ));
-        }
-
-        return Ok(Command::Version);
     }
 
     if ffmpeg_args.is_empty() {
         return Ok(help_command(HelpTopic::Global, false));
     }
 
-    if force_remote {
+    remote.validate_resources()?;
+
+    if no_download && (force_local || allow_fallback) {
+        return Err(CfmpegError::ParseError(
+            "--no-download requires cloud execution and cannot be used with --local or --allow-fallback".to_string(),
+        ));
+    }
+
+    if force_remote || no_download {
         remote.strict_remote = true;
     }
 
@@ -471,18 +452,6 @@ fn parse_passthrough(raw_args: Vec<String>) -> Result<Command> {
     })
 }
 
-fn value_after_equals<'a>(arg: &'a str, flag: &str) -> &'a str {
-    arg.split_once('=')
-        .map(|(_, value)| value)
-        .unwrap_or_else(|| panic!("expected {flag}=..."))
-}
-
-fn value_after_flag<'a>(args: &'a [String], index: usize, flag: &str) -> Result<&'a str> {
-    args.get(index)
-        .map(String::as_str)
-        .ok_or_else(|| CfmpegError::ParseError(format!("{flag} requires a value")))
-}
-
 fn suggested_cfmpeg_flag(arg: &str) -> Option<&'static str> {
     const OWNED_FLAGS: &[&str] = &[
         "--local",
@@ -499,6 +468,7 @@ fn suggested_cfmpeg_flag(arg: &str) -> Option<&'static str> {
 
     OWNED_FLAGS
         .iter()
+        .filter(|flag| candidate.len().abs_diff(flag.len()) <= 2)
         .filter_map(|flag| {
             let distance = damerau_levenshtein_distance(candidate, flag);
             (distance <= 2).then_some((*flag, distance))
@@ -878,6 +848,48 @@ mod tests {
     }
 
     #[test]
+    fn preserves_flag_shaped_ffmpeg_values_and_escaped_outputs() {
+        let original = [
+            "-i",
+            "--local",
+            "-metadata",
+            "--version",
+            "-c:v",
+            "--cf-gpu",
+            "--",
+            "--no-download",
+            "-n",
+        ];
+        let mut raw = args(&original);
+        raw.push("--remote".into());
+        let Command::Encode {
+            ffmpeg_args,
+            remote,
+            ..
+        } = parse_args(raw).expect("command")
+        else {
+            panic!("expected encode");
+        };
+        assert_eq!(ffmpeg_args, original);
+        assert!(remote.strict_remote);
+    }
+
+    #[test]
+    fn version_must_be_used_alone() {
+        assert_eq!(parse_args(args(&["--version"])).unwrap(), Command::Version);
+        assert!(parse_args(args(&["--cf-cpu=2", "--version"])).is_err());
+    }
+
+    #[test]
+    fn no_download_cannot_write_outputs_locally() {
+        for flag in ["--local", "--allow-fallback"] {
+            let error =
+                parse_args(args(&[flag, "--no-download", "-i", "in.mov", "out.mp4"])).unwrap_err();
+            assert!(error.to_string().contains("--no-download"));
+        }
+    }
+
+    #[test]
     fn parses_no_download_flag_separately_from_ffmpeg_args() {
         let command =
             parse_args(args(&["--no-download", "-i", "input.mov", "output.mp4"])).expect("command");
@@ -889,7 +901,10 @@ mod tests {
                 force_local: false,
                 no_download: true,
                 allow_fallback: false,
-                remote: RemoteExecutionOptions::default(),
+                remote: RemoteExecutionOptions {
+                    strict_remote: true,
+                    ..RemoteExecutionOptions::default()
+                },
             }
         );
     }

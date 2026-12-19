@@ -18,7 +18,6 @@ pub struct ApiClient {
 
 #[derive(Debug, Serialize)]
 pub struct CreateJobRequest {
-    #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub auto_prepare: bool,
     pub ffmpeg_args: Vec<String>,
     pub inputs: Vec<JobInput>,
@@ -110,8 +109,9 @@ pub enum IngestMode {
     DirectStream,
     SegmentedUpload,
     #[default]
-    #[serde(other)]
     Durable,
+    #[serde(other)]
+    Unknown,
 }
 
 #[derive(Debug, Deserialize, Clone, Copy, PartialEq, Eq)]
@@ -173,8 +173,9 @@ pub struct UploadTarget {
 #[serde(rename_all = "snake_case")]
 pub enum UploadMethod {
     Multipart,
-    #[serde(other)]
     Direct,
+    #[serde(other)]
+    Unknown,
 }
 
 #[derive(Debug, Serialize, Default)]
@@ -342,6 +343,7 @@ pub struct UsageResponse {
 
 #[derive(Debug, Deserialize)]
 struct ApiErrorResponse {
+    #[serde(alias = "detail", alias = "message")]
     pub error: String,
     #[serde(default)]
     pub code: Option<String>,
@@ -402,10 +404,32 @@ pub struct ProgressEvent {
 
 const NO_BODY: Option<&()> = None;
 
+pub(crate) fn is_transient_api_error(error: &CfmpegError) -> bool {
+    match error {
+        CfmpegError::Http(_) | CfmpegError::ApiUnreachable(_) => true,
+        CfmpegError::Api { status, .. } => matches!(status, 408 | 429 | 500..=599),
+        _ => false,
+    }
+}
+
+// Only replay operations whose effects are safe to repeat. In particular,
+// creating, starting and finalizing jobs must never pass through this path.
+async fn retry_idempotent<T>(request: impl AsyncFn() -> Result<T>) -> Result<T> {
+    for delay_ms in [250, 500] {
+        match request().await {
+            Err(error) if is_transient_api_error(&error) => {
+                tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+            }
+            result => return result,
+        }
+    }
+    request().await
+}
+
 impl ApiClient {
     pub fn from_config(config: &Config) -> Result<Self> {
         let api_key = config.require_api_key()?;
-        let base_url = config.api_base();
+        let base_url = config.api_base().trim_end_matches('/').to_owned();
         let client = Client::builder()
             .tcp_nodelay(true)
             .user_agent(format!("cfmpeg/{}", env!("CARGO_PKG_VERSION")))
@@ -449,7 +473,15 @@ impl ApiClient {
     }
 
     pub async fn cancel_job(&self, job_id: &str) -> Result<JobStatus> {
-        self.post(&format!("/jobs/{job_id}/cancel"), NO_BODY).await
+        let status: JobStatus = self
+            .post(&format!("/jobs/{job_id}/cancel"), NO_BODY)
+            .await?;
+        if status.job_id != job_id || status.status != JobState::Cancelled {
+            return Err(CfmpegError::Protocol(format!(
+                "server did not confirm cancellation of job {job_id}"
+            )));
+        }
+        Ok(status)
     }
 
     pub async fn request_segment_upload_targets(
@@ -457,13 +489,20 @@ impl ApiClient {
         job_id: &str,
         request: &SegmentUploadTargetsRequest,
     ) -> Result<Vec<SegmentUploadTarget>> {
-        let payload: SegmentUploadTargetsResponse = self
-            .post(
-                &format!("/jobs/{job_id}/ingest/segments/upload-targets"),
-                Some(request),
-            )
-            .await?;
+        let path = format!("/jobs/{job_id}/ingest/segments/upload-targets");
+        let payload: SegmentUploadTargetsResponse =
+            retry_idempotent(async || self.post(&path, Some(request)).await).await?;
 
+        if payload.targets.len() != request.count as usize
+            || payload.targets.iter().enumerate().any(|(offset, target)| {
+                request.start_index.checked_add(offset as u32) != Some(target.index)
+            })
+        {
+            return Err(CfmpegError::Protocol(format!(
+                "expected {} consecutive segment targets starting at {}",
+                request.count, request.start_index
+            )));
+        }
         Ok(payload.targets)
     }
 
@@ -481,8 +520,8 @@ impl ApiClient {
         job_id: &str,
         request: &IngestProgressRequest,
     ) -> Result<JobStatus> {
-        self.post(&format!("/jobs/{job_id}/ingest/progress"), Some(request))
-            .await
+        let path = format!("/jobs/{job_id}/ingest/progress");
+        retry_idempotent(async || self.post(&path, Some(request)).await).await
     }
 
     pub async fn get_job_status(&self, job_id: &str) -> Result<JobStatus> {
@@ -490,7 +529,15 @@ impl ApiClient {
     }
 
     pub async fn get_job_status_with_output(&self, job_id: &str) -> Result<JobStatus> {
-        self.get(&format!("/jobs/{job_id}?include_output=1")).await
+        let status: JobStatus = self
+            .get(&format!("/jobs/{job_id}?include_output=1"))
+            .await?;
+        if status.job_id != job_id {
+            return Err(CfmpegError::Protocol(format!(
+                "unexpected job id in status for {job_id}"
+            )));
+        }
+        Ok(status)
     }
 
     /// Authenticates the progress stream on the caller's long-running HTTP client.
@@ -511,7 +558,7 @@ impl ApiClient {
             return true;
         };
 
-        !matches!(host, "127.0.0.1" | "localhost" | "::1")
+        !matches!(host, "127.0.0.1" | "localhost" | "[::1]")
     }
 
     pub async fn get_outputs(&self, job_id: &str) -> Result<JobOutputResponse> {
@@ -519,7 +566,8 @@ impl ApiClient {
     }
 
     pub async fn get_output_batches(&self, job_id: &str) -> Result<JobOutputResponse> {
-        self.get(&format!("/jobs/{job_id}/output-batches")).await
+        let path = format!("/jobs/{job_id}/output-batches");
+        retry_idempotent(async || self.get(&path).await).await
     }
 
     pub async fn get_usage(&self) -> Result<UsageResponse> {
@@ -563,7 +611,11 @@ impl ApiClient {
 
 async fn handle_response<T: DeserializeOwned>(response: Response) -> Result<T> {
     if response.status().is_success() {
-        return response.json::<T>().await.map_err(CfmpegError::from);
+        // A failed body transfer may be transient. A complete response that
+        // violates the contract should neither trigger retries nor local fallback.
+        let bytes = response.bytes().await?;
+        return serde_json::from_slice(&bytes)
+            .map_err(|error| CfmpegError::Protocol(format!("invalid API response: {error}")));
     }
 
     Err(error_from_response(response).await)
@@ -597,6 +649,130 @@ mod tests {
         JobOutputResponse, JobState, JobStatus, OutputDeliveryMode, ProgressEvent, StartJobRequest,
         StreamStrategy, UploadMethod, UploadTarget, UsageResponse,
     };
+
+    use crate::error::CfmpegError;
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+    use tokio::net::TcpListener;
+    use tokio::time::{timeout, Duration};
+
+    async fn local_api() -> (ApiClient, TcpListener) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let api = ApiClient {
+            client: reqwest::Client::builder().no_proxy().build().unwrap(),
+            base_url: format!("http://{}", listener.local_addr().unwrap()),
+            api_key: "cfm_testing".into(),
+        };
+        (api, listener)
+    }
+
+    async fn reply(listener: &TcpListener, status: u16, body: &str) {
+        let (socket, _) = listener.accept().await.unwrap();
+        let mut reader = BufReader::new(socket);
+        let mut len = 0;
+        let mut line = String::new();
+        while reader.read_line(&mut line).await.unwrap() > 2 {
+            if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                len = value.trim().parse().unwrap();
+            }
+            line.clear();
+        }
+        reader.read_exact(&mut vec![0; len]).await.unwrap();
+        let response = format!(
+            "HTTP/1.1 {status} Mock\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        );
+        reader
+            .get_mut()
+            .write_all(response.as_bytes())
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn job_deadline_interrupts_an_in_flight_poll() {
+        let (api, listener) = local_api().await;
+        let wait = crate::job::wait_for_completion(&api, &api.client, "job_1", 1);
+        let stalled = async {
+            let (_socket, _) = listener.accept().await.unwrap();
+            std::future::pending::<()>().await
+        };
+        tokio::select! {
+            result = wait => assert!(matches!(result, Err(CfmpegError::JobTimeout(1)))),
+            _ = stalled => unreachable!(),
+            _ = tokio::time::sleep(Duration::from_secs(3)) => panic!("poll outlived deadline"),
+        }
+    }
+
+    #[tokio::test]
+    async fn retries_a_transient_poll_then_stops_on_a_protocol_error() {
+        let (api, listener) = local_api().await;
+        let server = async {
+            reply(&listener, 408, "").await;
+            reply(&listener, 200, r#"{"job_id":"job_1","status":"unknown"}"#).await;
+        };
+        let wait = crate::job::wait_for_completion(&api, &api.client, "job_1", 3);
+        let (result, ()) = timeout(Duration::from_secs(4), async { tokio::join!(wait, server) })
+            .await
+            .unwrap();
+        assert!(matches!(result, Err(CfmpegError::Protocol(_))));
+    }
+
+    #[tokio::test]
+    async fn rejects_mismatched_status_and_unconfirmed_cancellation() {
+        let (api, listener) = local_api().await;
+        let (status, ()) = tokio::join!(
+            api.get_job_status_with_output("job_1"),
+            reply(&listener, 200, r#"{"job_id":"job_2","status":"completed"}"#),
+        );
+        assert!(matches!(status, Err(CfmpegError::Protocol(_))));
+        let (cancel, ()) = tokio::join!(
+            api.cancel_job("job_1"),
+            reply(
+                &listener,
+                200,
+                r#"{"job_id":"job_1","status":"processing"}"#
+            ),
+        );
+        assert!(matches!(cancel, Err(CfmpegError::Protocol(_))));
+    }
+
+    #[tokio::test]
+    async fn recovers_from_transient_batch_listing_errors_but_does_not_retry_expiry() {
+        let (api, listener) = local_api().await;
+        let server = async {
+            reply(&listener, 503, "").await;
+            reply(&listener, 200, r#"{"complete":true}"#).await;
+            reply(&listener, 410, r#"{"error":"expired"}"#).await;
+        };
+        let list = async {
+            assert!(api.get_output_batches("job_1").await.unwrap().complete);
+            assert!(matches!(
+                api.get_output_batches("job_1").await,
+                Err(CfmpegError::Api { status: 410, .. })
+            ));
+        };
+        timeout(Duration::from_secs(4), async { tokio::join!(list, server) })
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn rejects_reordered_signed_targets_before_upload() {
+        let (api, listener) = local_api().await;
+        let request = super::SegmentUploadTargetsRequest {
+            start_index: 4,
+            count: 2,
+        };
+        let (result, ()) = tokio::join!(
+            api.request_segment_upload_targets("job_1", &request),
+            reply(
+                &listener,
+                200,
+                r#"{"targets":[{"index":5,"upload_url":"five"},{"index":4,"upload_url":"four"}]}"#
+            ),
+        );
+        assert!(matches!(result, Err(CfmpegError::Protocol(_))));
+    }
 
     #[test]
     fn authenticates_the_progress_request_without_authenticating_signed_transfers() {
@@ -736,6 +912,11 @@ mod tests {
         };
 
         assert!(!client.should_stream_progress());
+        let ipv6 = ApiClient {
+            base_url: "http://[::1]:8000/v1".into(),
+            ..client
+        };
+        assert!(!ipv6.should_stream_progress());
     }
 
     #[test]
@@ -747,26 +928,6 @@ mod tests {
         };
 
         assert!(client.should_stream_progress());
-    }
-
-    #[test]
-    fn auto_prepare_is_only_serialized_when_requested() {
-        for auto_prepare in [false, true] {
-            let request = super::CreateJobRequest {
-                auto_prepare,
-                ffmpeg_args: vec![],
-                inputs: vec![],
-                outputs: vec![],
-                execution: Default::default(),
-                output_delivery: None,
-            };
-            let json = serde_json::to_value(request).unwrap();
-            assert_eq!(
-                json.get("auto_prepare")
-                    .and_then(serde_json::Value::as_bool),
-                auto_prepare.then_some(true)
-            );
-        }
     }
 
     #[test]

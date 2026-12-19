@@ -200,40 +200,43 @@ fn classify_input(path: &str, format: Option<&str>) -> Result<Input> {
         return Ok(Input::Special(path.to_string()));
     }
 
-    if is_remote_url(path) {
-        return Ok(Input::Url(path.to_string()));
+    if let Some((scheme, _)) = path.split_once("://") {
+        if scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https") {
+            return Ok(Input::Url(path.to_string()));
+        }
+        if scheme.len() > 1 && !scheme.eq_ignore_ascii_case("file") && !scheme.contains('/') {
+            return Err(CfmpegError::ParseError(
+                "remote URL inputs require HTTP or HTTPS; use `--local` for other protocols"
+                    .to_string(),
+            ));
+        }
     }
 
-    if is_remote_unsupported_input(path) {
+    // FFmpeg treats file: as an explicit filesystem path, including file:-.
+    let file = path.strip_prefix("file:");
+    let path = file.unwrap_or(path);
+    if path.starts_with("/dev/")
+        || (file.is_none() && (path == "-" || path.starts_with("pipe:") || path.starts_with("fd:")))
+    {
         return Err(CfmpegError::ParseError(format!(
             "input `{path}` cannot be used for remote execution; stdin, pipe, and /dev inputs require `--local`"
         )));
     }
 
-    if is_special_input(path) {
-        return Ok(Input::Special(path.to_string()));
+    let metadata = std::fs::metadata(path).map_err(|error| match error.kind() {
+        std::io::ErrorKind::NotFound => CfmpegError::InputNotFound(path.to_string()),
+        _ => CfmpegError::Io(error),
+    })?;
+    if !metadata.is_file() {
+        return Err(CfmpegError::ParseError(format!(
+            "input `{path}` is not a regular file; run this command with `--local`"
+        )));
     }
 
-    // ffmpeg reads `file:in.mov` as the plain path `in.mov`.
-    let path = path.strip_prefix("file:").unwrap_or(path);
-    let path_buf = PathBuf::from(path);
-    if !path_buf.exists() {
-        return Err(CfmpegError::InputNotFound(path.to_string()));
-    }
-
-    let size = std::fs::metadata(&path_buf)?.len();
     Ok(Input::LocalFile {
-        path: path_buf,
-        size,
+        path: PathBuf::from(path),
+        size: metadata.len(),
     })
-}
-
-fn is_remote_url(path: &str) -> bool {
-    [
-        "http://", "https://", "s3://", "r2://", "gs://", "rtmp://", "rtsp://", "srt://",
-    ]
-    .iter()
-    .any(|prefix| path.starts_with(prefix))
 }
 
 fn is_special_input(path: &str) -> bool {
@@ -242,10 +245,6 @@ fn is_special_input(path: &str) -> bool {
         || path.starts_with("testsrc")
         || path.starts_with("anullsrc")
         || path.starts_with("nullsrc")
-}
-
-fn is_remote_unsupported_input(path: &str) -> bool {
-    path == "-" || path.starts_with("pipe:") || path.starts_with("/dev/")
 }
 
 fn rewrite_input(input: &Input, input_counter: usize) -> String {
@@ -931,8 +930,41 @@ mod tests {
     }
 
     #[test]
+    fn only_lavfi_treats_source_names_as_graphs() {
+        for prefix in ["testsrc", "anullsrc", "color=", "nullsrc"] {
+            let name = format!("{prefix}-{}.mov", Uuid::new_v4());
+            assert!(
+                matches!(super::classify_input(&name, None), Err(CfmpegError::InputNotFound(path)) if path == name)
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_directories_before_job_creation() {
+        let error = super::classify_input(".", None).unwrap_err();
+        assert!(error.to_string().contains("regular file"));
+    }
+
+    #[test]
+    fn url_schemes_match_worker_support() {
+        for scheme in ["http", "https", "HTTPS"] {
+            let url = format!("{scheme}://example.com/video.mp4");
+            assert!(
+                matches!(super::classify_input(&url, None), Ok(Input::Url(value)) if value == url)
+            );
+        }
+        for scheme in ["s3", "r2", "gs", "rtsp", "rtmp", "srt", "ftp"] {
+            let url = format!("{scheme}://example.com/video.mp4");
+            assert!(super::classify_input(&url, None)
+                .unwrap_err()
+                .to_string()
+                .contains("HTTP or HTTPS"));
+        }
+    }
+
+    #[test]
     fn rejects_stdin_pipe_and_device_inputs_for_remote_execution() {
-        for input in ["-", "pipe:0", "/dev/video0"] {
+        for input in ["-", "pipe:0", "fd:0", "/dev/video0", "file:/dev/null"] {
             let args = vec![
                 "-i".to_string(),
                 input.to_string(),

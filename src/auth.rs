@@ -67,9 +67,22 @@ pub fn logout(config: &mut Config) -> Result<()> {
 }
 
 pub fn mask_secret(secret: &str) -> String {
-    if secret.len() <= 8 {
-        return "*".repeat(secret.len());
+    let length = secret.chars().count();
+    if length <= 8 {
+        return "*".repeat(length);
     }
 
-    format!("{}...{}", &secret[..4], &secret[secret.len() - 4..])
+    let start: String = secret.chars().take(4).collect();
+    let end: String = secret.chars().skip(length - 4).collect();
+    format!("{start}...{end}")
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn masks_by_character_even_for_non_ascii_input() {
+        assert_eq!(super::mask_secret("aé👋"), "***");
+        assert_eq!(super::mask_secret("abc🙂12345🙂def"), "abc🙂...🙂def");
+        assert_eq!(super::mask_secret("abcd1234efgh"), "abcd...efgh");
+    }
 }

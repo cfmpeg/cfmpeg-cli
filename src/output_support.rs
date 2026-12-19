@@ -29,6 +29,7 @@ pub fn ensure_supported(output: &str, options: &OutputOptions) -> Result<()> {
         (None, Some("m3u8")) => Some("hls"),
         (None, Some("mpd")) => Some("dash"),
         (None, Some("chk")) => Some("webm_chunk"),
+        (None, Some("y")) => Some("image2"),
         (None, _) => None,
     };
 
@@ -46,6 +47,9 @@ pub fn ensure_supported(output: &str, options: &OutputOptions) -> Result<()> {
         "the name contains a number pattern such as `%03d`, so ffmpeg writes a series of files and only files named on the command line are returned"
     } else {
         match guessed_muxer {
+            Some("image2") if extension.as_deref() == Some("y") => {
+                "image2 splits a .Y image into separate .Y, .U and .V files, and only the .Y file would be returned"
+            }
             Some("hls") => {
                 "HLS writes a playlist plus segment files, and only the playlist would be returned"
             }
@@ -133,6 +137,13 @@ mod tests {
         assert_rejected("out", Some("hds"), "manifest");
         assert_rejected("header.chk", None, "manifest");
         assert_rejected("header.hdr", Some("webm_chunk"), "manifest");
+    }
+
+    #[test]
+    fn rejects_split_image_planes_unless_a_single_file_muxer_is_forced() {
+        assert_rejected("frame.Y", None, ".U and .V");
+        assert_rejected("frame.y", Some("image2"), ".U and .V");
+        assert_eq!(rejection("frame.Y", Some("rawvideo")), None);
     }
 
     #[test]

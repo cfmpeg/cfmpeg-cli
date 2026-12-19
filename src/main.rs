@@ -145,14 +145,15 @@ fn handle_config_command(action: Option<ConfigAction>) -> Result<()> {
         }
         Some(ConfigAction::Show) => {
             let config = Config::load()?;
+            let remote = config.remote_execution_defaults()?;
             let display_config = DisplayConfig {
                 api_key: config.api_key().map(|value| auth::mask_secret(&value)),
                 api_base: config.api_base(),
                 allow_fallback: config.allow_fallback()?,
-                remote_profile: config.remote_profile.clone(),
-                remote_cpu: config.remote_cpu,
-                remote_memory_mb: config.remote_memory_mb,
-                remote_timeout_seconds: config.remote_timeout_seconds,
+                remote_profile: remote.profile,
+                remote_cpu: remote.cpu,
+                remote_memory_mb: remote.memory_mb,
+                remote_timeout_seconds: remote.timeout_seconds,
             };
 
             let contents = toml::to_string_pretty(&display_config).map_err(|error| {

@@ -4,9 +4,9 @@ use crate::media_tools;
 use reqwest::header::CONTENT_TYPE;
 use reqwest::Client;
 use std::path::Path;
-use std::process::Stdio;
-use tokio::io::{AsyncReadExt, BufReader};
-use tokio::process::Command;
+use std::process::{ExitStatus, Stdio};
+use tokio::io::{AsyncRead, AsyncReadExt};
+use tokio::process::{Child, Command};
 use tokio_util::io::ReaderStream;
 
 pub async fn stream_input(client: &Client, ingest: &JobIngest, input_path: &Path) -> Result<()> {
@@ -56,30 +56,17 @@ pub async fn stream_input(client: &Client, ingest: &JobIngest, input_path: &Path
                 .spawn()?;
 
             let stdout = child.stdout.take().expect("remux stdout is piped");
-            let stderr = child.stderr.take().expect("remux stderr is piped");
-
-            let stderr_task = tokio::spawn(async move {
-                let mut reader = BufReader::new(stderr);
-                let mut output = String::new();
-                reader.read_to_string(&mut output).await?;
-
-                Ok::<String, std::io::Error>(output)
-            });
-
             let body = reqwest::Body::wrap_stream(ReaderStream::with_capacity(
                 stdout,
                 crate::transfer::STREAM_BUFFER_BYTES,
             ));
-            let response =
-                handle_stream_response(client, stream_url, claim_url, content_type, body).await;
+            // Dropping the child on a rejected request also stops a blocked remux.
+            let ((), (status, stderr_output)) = tokio::try_join!(
+                handle_stream_response(client, stream_url, claim_url, content_type, body),
+                wait_for_helper(child),
+            )?;
 
-            let status = child.wait().await?;
-            let stderr_output = stderr_task.await.map_err(|error| CfmpegError::Upload {
-                filename: input_path.display().to_string(),
-                reason: format!("local remux stderr task failed: {error}"),
-            })??;
-
-            if !status.success() && response.is_ok() {
+            if !status.success() {
                 let detail = stderr_output
                     .lines()
                     .rev()
@@ -93,11 +80,34 @@ pub async fn stream_input(client: &Client, ingest: &JobIngest, input_path: &Path
                 });
             }
 
-            response
+            Ok(())
         }
         StreamStrategy::Unknown => Err(CfmpegError::Protocol(
             "unsupported direct stream strategy".to_string(),
         )),
+    }
+}
+
+/// Drains piped diagnostics while the helper runs so a full pipe cannot block FFmpeg.
+pub(crate) async fn wait_for_helper(mut child: Child) -> Result<(ExitStatus, String)> {
+    let stderr = child.stderr.take().expect("helper stderr is piped");
+    Ok(tokio::try_join!(child.wait(), stderr_tail(stderr))?)
+}
+
+async fn stderr_tail(mut stderr: impl AsyncRead + Unpin) -> std::io::Result<String> {
+    const LIMIT: usize = 8192;
+    let mut tail = Vec::with_capacity(2 * LIMIT);
+    let mut chunk = [0; LIMIT];
+    loop {
+        let len = stderr.read(&mut chunk).await?;
+        if len == 0 {
+            let start = tail.len().saturating_sub(LIMIT);
+            return Ok(String::from_utf8_lossy(&tail[start..]).into_owned());
+        }
+        if tail.len() + len > 2 * LIMIT {
+            tail.drain(..tail.len() - LIMIT);
+        }
+        tail.extend_from_slice(&chunk[..len]);
     }
 }
 
@@ -133,6 +143,30 @@ fn stream_content_type(input_format: &str) -> &str {
 #[cfg(test)]
 mod tests {
     use super::stream_content_type;
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn drains_more_than_a_pipe_of_diagnostics_and_keeps_the_tail() {
+        use std::process::Stdio;
+        use std::time::Duration;
+        let child = tokio::process::Command::new("sh")
+            .args([
+                "-c",
+                "head -c 1048576 /dev/zero >&2; echo last-error >&2; exit 1",
+            ])
+            .stderr(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let (status, detail) =
+            tokio::time::timeout(Duration::from_secs(5), super::wait_for_helper(child))
+                .await
+                .expect("stderr pipe blocked the helper")
+                .unwrap();
+        assert!(!status.success());
+        assert!(detail.ends_with("last-error\n"));
+        assert!(detail.len() < 1048576);
+    }
 
     #[test]
     fn uses_mpegts_content_type_for_streamed_ts_inputs() {

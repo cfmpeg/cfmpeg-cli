@@ -1,18 +1,12 @@
 # cfmpeg
 
-Cloud ffmpeg — run ffmpeg commands on powerful remote containers.
+Run FFmpeg jobs from your terminal on remote CPU workers. cfmpeg uploads local inputs, streams progress and writes the finished files to disk.
 
 ```bash
-# Instead of this (runs locally, takes 45 minutes):
-ffmpeg -i input.mov -c:v libx265 -crf 28 output.mp4
-
-# Run this (runs in the cloud, takes 3 minutes):
 cfmpeg -i input.mov -c:v libx265 -crf 28 output.mp4
 ```
 
-cfmpeg is a drop-in replacement for `ffmpeg`. Same arguments, same behavior — but processing happens on remote containers. The output file appears locally as if ffmpeg ran on your machine.
-
-No Docker. No Python. No cloud credentials. Install, authenticate, go.
+Transfer time counts toward the time you wait. A short clip may finish sooner on your machine. Use `--local` to run FFmpeg there.
 
 ## Install
 
@@ -32,7 +26,7 @@ Set `CFMPEG_INSTALL_DIR` to pick another prefix and `CFMPEG_VERSION` to pin a re
 
 ### Prebuilt binaries
 
-Every [release](https://github.com/cfmpeg/cfmpeg-cli/releases/latest) carries one archive per platform, each with a `.sha256` checksum next to it:
+The release workflow builds the following archives and a `.sha256` checksum for each. Check [the release assets](https://github.com/cfmpeg/cfmpeg-cli/releases/latest) before choosing a target. Public v0.1.6 includes macOS and glibc Linux builds. It predates the `download` command, opt-in fallback, Windows and musl archives, and bundled notices described here.
 
 | Platform | Archive |
 | --- | --- |
@@ -48,12 +42,7 @@ Each archive holds `bin/cfmpeg` and `libexec/ffmpeg` (`cfmpeg.exe` and `ffmpeg.e
 Keep the two directories side by side, because cfmpeg looks for its helper in `libexec` next to its own `bin` directory.
 A `licenses` directory carries the licences of everything in the archive, including the FFmpeg build's source and configure flags.
 
-The musl archives are statically linked. Use them on Alpine and other images without glibc, and on distributions whose glibc is too old for the regular Linux builds:
-
-```bash
-# x86_64; use cfmpeg-linux-arm64-musl.tar.gz on arm64
-wget -qO- https://github.com/cfmpeg/cfmpeg-cli/releases/latest/download/cfmpeg-linux-x64-musl.tar.gz | tar -xz -C /usr/local bin libexec
-```
+The musl archives are statically linked for Alpine and other images without glibc. The install script detects musl automatically when the selected release provides a musl archive.
 
 On Windows, extract `cfmpeg-windows-x64.zip` and add its `bin` folder to your `PATH`.
 
@@ -69,7 +58,7 @@ cfmpeg auth login
 # See cfmpeg-specific commands and flags
 cfmpeg --help
 
-# Use it exactly like ffmpeg
+# Encode a local file
 cfmpeg -i input.mov -c:v libx265 -crf 28 output.mp4
 
 # Request larger remote hardware without changing ffmpeg args
@@ -111,12 +100,12 @@ cfmpeg --remote -i https://test-videos.co.uk/vids/bigbuckbunny/mp4/h264/360/Big_
 
 ## Features
 
-- **ffmpeg-compatible arguments** — ffmpeg 8 arguments pass through unchanged; what cannot run remotely is rejected before anything is uploaded (see [Not Supported Yet](#not-supported-yet))
+- **FFmpeg arguments** — cfmpeg checks the command against the worker’s FFmpeg 8 build before uploading (see [Not Supported Yet](#not-supported-yet))
 - **Parallel multipart uploads** — large files upload fast with chunked parallel transfers
 - **Real-time progress** — streaming progress display, just like local ffmpeg
 - **Opt-in local fallback** — with `--allow-fallback`, cfmpeg runs local ffmpeg when remote execution is unavailable (see [Local Fallback](#local-fallback))
 - **Automatic output delivery** — completed outputs are downloaded back to your local filesystem, and a file only appears at its destination once it is complete
-- **Ctrl-C cancels the job** — interrupting cfmpeg cancels the remote job, so nothing keeps running or billing (see [Interrupting a Job](#interrupting-a-job))
+- **Cancellation** — Ctrl-C requests cancellation and reports whether the server confirmed it (see [Interrupting a Job](#interrupting-a-job))
 - **URL passthrough** — remote URLs are fetched directly by the container, no upload needed
 
 ## Authentication
@@ -179,9 +168,9 @@ Environment variables override the config file:
 | `--remote` | Require cloud execution; never fall back, even when the config allows it |
 | `--no-download` | Leave outputs in cloud storage and print signed URLs |
 | `--cf-profile <balanced\|highcpu>` | Remote execution profile |
-| `--cf-cpu <cores>` | Remote CPU cores |
-| `--cf-memory <size>` | Remote memory, e.g. `4096`, `512m`, `16g` |
-| `--cf-timeout <duration>` | Remote job timeout, e.g. `3600`, `90s`, `15m`, `2h` |
+| `--cf-cpu <cores>` | Remote CPU cores, 1 to 64 |
+| `--cf-memory <size>` | Remote memory from 128 MiB to 256 GiB, e.g. `4096`, `512m`, `16g` |
+| `--cf-timeout <duration>` | Remote job timeout up to 24 hours, e.g. `3600`, `90s`, `15m`, `2h` |
 | `cfmpeg cancel <job_id>` | Cancel a remote job |
 | `cfmpeg download [-y\|-n] <job_id> [paths...]` | Download the outputs of a finished job again |
 
@@ -193,12 +182,7 @@ Any `--cf-*` flag also implies `--remote`, unless `--allow-fallback` is given on
 cfmpeg usage          # Current billing period summary
 ```
 
-Billed per second of container wall-clock time.
-
-Remote jobs are priced from the resources reserved for the resolved execution
-profile, not from a flat CPU tier. The server combines the current CPU core-minute
-and memory GiB-minute rates, applies the configured minimum billable duration,
-and records the exact charge against your prepaid balance.
+When a job starts, the server reserves part of your prepaid balance and saves the CPU rate, memory rate and minimum billable duration. A completed job pays for worker runtime, subject to that minimum. A job stopped at its spend limit uses the full reservation. Other failed jobs and cancellations release it.
 
 Use the billing dashboard for the current profile quotes, and `cfmpeg usage` for
 your current balance and job charges.
@@ -239,9 +223,9 @@ Each output is downloaded to a temporary file in the destination directory (`.cf
 
 ## Interrupting a Job
 
-Ctrl-C (SIGINT) and SIGTERM cancel the remote job before cfmpeg exits. cfmpeg prints one line saying that the job was cancelled, or how to cancel it with `cfmpeg cancel <job_id>` when the request failed, and exits with status 130 (SIGINT) or 143 (SIGTERM).
+Ctrl-C (SIGINT) and SIGTERM ask the server to cancel the remote job before cfmpeg exits. cfmpeg prints one line saying that the job was cancelled, or how to cancel it with `cfmpeg cancel <job_id>` when the request failed, and exits with status 130 (SIGINT) or 143 (SIGTERM).
 
-The job is cancelled the same way whenever cfmpeg gives up on a job that has not finished: when the job timeout (`--cf-timeout`, one hour by default) has passed, when an upload fails, or when the job's status cannot be read any more.
+The CLI requests cancellation the same way whenever cfmpeg gives up on a job that has not finished: when the job timeout (`--cf-timeout`, one hour by default) has passed, when an upload fails, or when the job's status cannot be read any more.
 
 A job that has already completed is never cancelled. If its download fails or is interrupted, cfmpeg says so and prints the signed URLs of the outputs, which stay in cloud storage until they expire. Fetch them again with `cfmpeg download`.
 
@@ -290,19 +274,17 @@ cargo build --locked
 
 The GitHub Actions workflow in `.github/workflows/ci.yml` runs the same checks on pushes and pull requests to `main`.
 
-The table of ffmpeg options in `src/ffmpeg_options/table.rs` is generated and checked in. Its input is the dump in `scripts/ffmpeg-dumps/worker-conda-forge-linux-x64/`: what the remote worker's ffmpeg (conda-forge build, ffmpeg 8.1.2, linux x86_64) prints for `-version` and `-h full`, and how it reacted when each option was probed. `cargo test` fails when the table and the dump disagree.
+When the worker's FFmpeg build changes, refresh the CLI's option table. The CLI uses it to tell whether the next argument is an option value or an output path.
 
-The worker tracks ffmpeg 8.x, so the dump and the table have to be regenerated whenever the worker's ffmpeg changes:
+With the two repositories checked out side by side and the worker's Python dependencies installed, run these commands from the CLI repository.
 
 ```bash
-# 1. Where the worker's ffmpeg is installed (the script needs Python 3 and nothing else)
-python3 generate-ffmpeg-options.py --capture worker-conda-forge-linux-x64 --ffmpeg "$(command -v ffmpeg)"
-
-# 2. Replace scripts/ffmpeg-dumps/worker-conda-forge-linux-x64 with that directory, then
-scripts/generate-ffmpeg-options.py
+(cd ../webapp && modal run scripts/capture-worker-ffmpeg-options.py)
+python3 scripts/generate-ffmpeg-options.py
+cargo test
 ```
 
-The header of `scripts/generate-ffmpeg-options.py` describes the details.
+The first command runs a temporary container using the worker's pinned FFmpeg build. Commit both `scripts/ffmpeg-dumps/worker-linux-x64/` and `src/ffmpeg_options/table.rs`. The tests check that the table matches the dump.
 
 ## Releases
 

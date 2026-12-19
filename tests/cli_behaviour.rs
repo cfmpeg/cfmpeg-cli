@@ -556,6 +556,28 @@ fn missing_output_directory_fails_before_any_request() {
 }
 
 #[test]
+fn invalid_resource_requests_fail_before_connecting_to_the_api() {
+    let api = MockApi::start(Scenario::default());
+    let (config, outputs) = workspace();
+    for (flag, value) in [
+        ("--cf-cpu", "65"),
+        ("--cf-memory", "127m"),
+        ("--cf-memory", "257g"),
+        ("--cf-timeout", "25h"),
+    ] {
+        let output = cfmpeg(&api.api_base(), config.path())
+            .current_dir(outputs.path())
+            .args([flag, value, "-i", INPUT_URL, "out.mp4"])
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(1));
+        assert!(stderr(&output).contains(flag), "{}", stderr(&output));
+    }
+    assert!(api.requests().is_empty());
+    assert!(file_names(outputs.path()).is_empty());
+}
+
+#[test]
 fn unknown_options_and_unsupported_outputs_fail_before_any_request() {
     let api = MockApi::start(Scenario::default());
     let (config, outputs) = workspace();
@@ -568,6 +590,13 @@ fn unknown_options_and_unsupported_outputs_fail_before_any_request() {
         (
             &["-i", INPUT_URL, "-f", "hls", "stream.m3u8"][..],
             "not supported for remote execution yet",
+        ),
+        (&["-i", INPUT_URL, "frame.Y"][..], ".U and .V files"),
+        (&["-i", INPUT_URL, "-report", "out.mp4"][..], "side file"),
+        (&["-i", ".", "out.mp4"][..], "regular file"),
+        (
+            &["-i", "s3://example.com/video.mov", "out.mp4"][..],
+            "HTTP or HTTPS",
         ),
         (
             &["-i", INPUT_URL, "thumb%03d.jpg"][..],
@@ -1524,6 +1553,42 @@ mod unix {
     }
 
     #[test]
+    fn local_mode_ignores_invalid_cloud_configuration() {
+        let (config, outputs) = workspace();
+        let (script, log) = fake_ffmpeg(config.path());
+        fs::write(config.path().join("config.toml"), "invalid toml").unwrap();
+        let output = cfmpeg(&unreachable_api_base(), config.path())
+            .env("CFMPEG_REMOTE_CPU", "bad")
+            .env("CFMPEG_FFMPEG_BINARY", &script)
+            .args(["--local", "-i", "--version", "--", "--remote"])
+            .current_dir(outputs.path())
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(7), "{}", stderr(&output));
+        assert_eq!(
+            fs::read_to_string(log).unwrap().trim(),
+            "-i --version -- --remote"
+        );
+    }
+
+    #[test]
+    fn no_download_prevents_configured_local_fallback() {
+        let (config, outputs) = workspace();
+        let (script, log) = fake_ffmpeg(config.path());
+        let output = cfmpeg(&unreachable_api_base(), config.path())
+            .env_remove("CFMPEG_API_KEY")
+            .env("CFMPEG_ALLOW_FALLBACK", "true")
+            .env("CFMPEG_FFMPEG_BINARY", &script)
+            .args(["--no-download", "-i", INPUT_URL, "out.mp4"])
+            .current_dir(outputs.path())
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
+        assert!(stderr(&output).contains("not authenticated"));
+        assert!(!log.exists());
+    }
+
+    #[test]
     fn local_mode_returns_the_exit_code_of_ffmpeg() {
         let (config, outputs) = workspace();
         let (script, log) = fake_ffmpeg(config.path());
@@ -1586,4 +1651,57 @@ mod unix {
             arguments.join(" ")
         );
     }
+}
+
+#[test]
+fn config_show_applies_all_remote_environment_overrides() {
+    let (config, _) = workspace();
+    fs::write(
+        config.path().join("config.toml"),
+        "remote_cpu = 1\nremote_profile = 'balanced'",
+    )
+    .unwrap();
+    let output = cfmpeg(&unreachable_api_base(), config.path())
+        .env("CFMPEG_REMOTE_CPU", "4")
+        .env("CFMPEG_REMOTE_MEMORY", "8g")
+        .env("CFMPEG_REMOTE_TIMEOUT", "15m")
+        .env("CFMPEG_REMOTE_PROFILE", "highcpu")
+        .args(["config", "show"])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{}", stderr(&output));
+    let shown: toml::Value = toml::from_str(&String::from_utf8(output.stdout).unwrap()).unwrap();
+    assert_eq!(shown["remote_cpu"].as_integer(), Some(4));
+    assert_eq!(shown["remote_memory_mb"].as_integer(), Some(8192));
+    assert_eq!(shown["remote_timeout_seconds"].as_integer(), Some(900));
+    assert_eq!(shown["remote_profile"].as_str(), Some("highcpu"));
+}
+
+#[test]
+fn config_rejects_zero_remote_resources() {
+    let (config, _) = workspace();
+    for key in ["remote_cpu", "remote_memory_mb", "remote_timeout_seconds"] {
+        fs::write(config.path().join("config.toml"), format!("{key} = 0")).unwrap();
+        let output = cfmpeg(&unreachable_api_base(), config.path())
+            .args(["config", "show"])
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(1));
+        assert!(stderr(&output).contains(key), "{}", stderr(&output));
+    }
+}
+
+#[test]
+fn auth_status_ignores_blank_saved_keys() {
+    let (config, _) = workspace();
+    fs::write(config.path().join("config.toml"), "api_key = '  '").unwrap();
+    let output = cfmpeg(&unreachable_api_base(), config.path())
+        .env_remove("CFMPEG_API_KEY")
+        .args(["auth", "status"])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert!(String::from_utf8(output.stdout)
+        .unwrap()
+        .contains("Not authenticated."));
 }

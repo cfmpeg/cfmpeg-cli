@@ -26,6 +26,39 @@ impl RemoteExecutionOptions {
             && self.timeout_seconds.is_none()
     }
 
+    /// Keep flags, environment overrides and saved defaults inside the API contract.
+    pub fn validate_resources(&self) -> Result<()> {
+        for (name, value, range, unit) in [
+            (
+                "--cf-cpu (remote_cpu)",
+                self.cpu.map(u32::from),
+                1..=64,
+                "cores",
+            ),
+            (
+                "--cf-memory (remote_memory_mb)",
+                self.memory_mb,
+                128..=262_144,
+                "MiB",
+            ),
+            (
+                "--cf-timeout (remote_timeout_seconds)",
+                self.timeout_seconds,
+                1..=86_400,
+                "seconds",
+            ),
+        ] {
+            if value.is_some_and(|v| !range.contains(&v)) {
+                return Err(CfmpegError::Config(format!(
+                    "{name} must be between {} and {} {unit}",
+                    range.start(),
+                    range.end()
+                )));
+            }
+        }
+        Ok(())
+    }
+
     pub fn merge_defaults(&self, defaults: &Self) -> Self {
         Self {
             profile: self.profile.clone().or_else(|| defaults.profile.clone()),

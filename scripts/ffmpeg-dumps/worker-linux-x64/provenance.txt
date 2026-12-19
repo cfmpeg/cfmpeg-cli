@@ -1,0 +1,1 @@
+captured 2026-12-19 on Linux x86_64 with generate-ffmpeg-options.py --capture; help-full.txt is cut after the 'AVFilter AVOptions:' heading

@@ -45,6 +45,14 @@ jobs:
       - name: Run tests
         run: cargo test --locked
 
+      - name: Verify corrupt FFmpeg batches cannot replace finished files
+        run: |
+          if ! command -v ffmpeg >/dev/null; then
+            sudo apt-get update -qq
+            sudo apt-get install -y --no-install-recommends ffmpeg
+          fi
+          cargo test --locked a_corrupt_later_batch_never_replaces_the_complete_mp4 -- --ignored
+
       - name: Verify build
         run: cargo build --locked
 

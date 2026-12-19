@@ -3,7 +3,7 @@
 use crate::api::{
     ApiClient, CompleteIngestRequest, CompletedMultipartUpload, CreateJobRequest,
     CreateJobResponse, IngestMode, InputSource, JobExecution, JobInput, JobOutputResponse,
-    OutputDeliveryMode, OutputDeliveryRequest, StartJobRequest,
+    OutputDeliveryMode, OutputDeliveryRequest, StartJobRequest, UploadMethod,
 };
 use crate::config::Config;
 use crate::error::{CfmpegError, Result};
@@ -12,7 +12,7 @@ use crate::parser::{self, Input, ParsedCommand};
 use crate::remote::RemoteExecutionOptions;
 use crate::{download, fallback, job, local_output, segmented_upload, stream, transfer, upload};
 use console::style;
-use futures::StreamExt;
+use futures::{FutureExt, StreamExt, TryStreamExt};
 use reqwest::Client;
 use std::cell::Cell;
 
@@ -39,22 +39,22 @@ enum Fallback {
 enum JobOutcome {
     Completed,
     /// The API refused to start the job for a reason that allows a fallback.
-    /// Nothing has run remotely.
+    /// Confirm cancellation before a local retry, since a proxy can also refuse a start.
     StartRefused(CfmpegError),
 }
 
 /// Runs an encode and returns the CLI exit code.
 pub(super) async fn run(ffmpeg_args: &[String], options: EncodeOptions) -> Result<i32> {
+    if options.force_local {
+        eprintln!("  warning: running locally because --local was provided.");
+        return fallback::run_local(ffmpeg_args).await;
+    }
+
     let config = Config::load()?;
     let effective_remote = options
         .remote
         .merge_defaults(&config.remote_execution_defaults()?);
     let wait_timeout_seconds = remote_wait_timeout_seconds(&effective_remote);
-
-    if options.force_local {
-        eprintln!("  warning: running locally because --local was provided.");
-        return fallback::run_local(ffmpeg_args).await;
-    }
 
     let parsed = parser::parse_ffmpeg_args(ffmpeg_args)?;
     if !options.no_download {
@@ -66,10 +66,6 @@ pub(super) async fn run(ffmpeg_args: &[String], options: EncodeOptions) -> Resul
         config.allow_fallback()?,
         &effective_remote,
     );
-    // From here on an interrupt is handled by cfmpeg, so that a job that
-    // exists on the server is always cancelled.
-    let mut interrupts = Interrupts::listen()?;
-
     let api = match ApiClient::from_config(&config) {
         Ok(api) => api,
         Err(error @ CfmpegError::NotAuthenticated) => {
@@ -81,6 +77,79 @@ pub(super) async fn run(ffmpeg_args: &[String], options: EncodeOptions) -> Resul
 
     let http_client = transfer::streaming_client()?;
 
+    let create_job_request = create_job_request(&parsed, &effective_remote, options.no_download);
+    let mut interrupts = Interrupts::listen()?;
+    // Not raced against interrupts: giving up on this request could leave a
+    // job on the server whose id cfmpeg never learned.
+    let job = match api.create_job(&create_job_request).await {
+        Ok(job) => job,
+        Err(error) if should_fallback_on_create(&error) => {
+            // A new local listener would miss a signal received during creation.
+            if let Some(interrupt) = interrupts.next().now_or_never() {
+                return Err(CfmpegError::Interrupted(interrupt));
+            }
+            return run_locally_or_fail(ffmpeg_args, fallback, &config, &effective_remote, error)
+                .await;
+        }
+        Err(error) => return Err(error),
+    };
+
+    eprintln!("  {} job {}", style("->").cyan(), style(&job.job_id).dim());
+    if let Some(size) = describe_job_size(&job.execution) {
+        eprintln!("  {} {size}", style("->").cyan());
+    }
+    eprintln!("  {} starting remote execution", style("->").cyan());
+
+    // Set once the job has completed on the server. From then on a failure is
+    // a failed download of a result that was paid for, never a reason to cancel.
+    let job_completed = Cell::new(false);
+    let work = run_remote_job(
+        &api,
+        &http_client,
+        &job,
+        &parsed,
+        options.no_download,
+        wait_timeout_seconds,
+        &job_completed,
+    );
+    let outcome =
+        job::run_remote_work(&api, &job.job_id, &mut interrupts, &job_completed, work).await;
+
+    match outcome {
+        Ok(JobOutcome::Completed) => Ok(0),
+        Ok(JobOutcome::StartRefused(error)) => {
+            // A proxy may return 503 even if the server accepted the start.
+            // Never launch a second encode without confirmation of cancellation.
+            match job::cancel_remote_job(&api, &job.job_id, &mut interrupts).await {
+                Ok(()) => {}
+                Err(signal @ CfmpegError::Interrupted(_)) => return Err(signal),
+                Err(_) => return Err(error),
+            }
+
+            run_locally_or_fail(ffmpeg_args, fallback, &config, &effective_remote, error).await
+        }
+        Err(error) => {
+            if job_completed.get() {
+                // A second interrupt gives up on listing the outputs.
+                let listing = tokio::select! {
+                    listing = api.get_outputs(&job.job_id) => Some(listing),
+                    _ = interrupts.next() => None,
+                };
+                for line in remaining_output_lines(&job.job_id, listing) {
+                    eprintln!("  {line}");
+                }
+            }
+
+            Err(error)
+        }
+    }
+}
+
+fn create_job_request(
+    parsed: &ParsedCommand,
+    effective_remote: &RemoteExecutionOptions,
+    no_download: bool,
+) -> CreateJobRequest {
     let job_inputs: Vec<JobInput> = parsed
         .inputs
         .iter()
@@ -112,76 +181,17 @@ pub(super) async fn run(ffmpeg_args: &[String], options: EncodeOptions) -> Resul
         .map(|output| output.remote_name.clone())
         .collect();
 
-    let create_job_request = CreateJobRequest {
+    CreateJobRequest {
         ffmpeg_args: parsed.sandbox_args.clone(),
-        auto_prepare: job_inputs
-            .iter()
-            .any(|input| matches!(input.source, InputSource::Local)),
+        auto_prepare: true,
         inputs: job_inputs,
         outputs,
         execution: effective_remote.clone(),
-        output_delivery: (!options.no_download && parsed.outputs.len() == 1).then_some(
+        output_delivery: (!no_download && parsed.outputs.len() == 1).then_some(
             OutputDeliveryRequest {
                 mode: OutputDeliveryMode::ProgressiveBatches,
             },
         ),
-    };
-
-    // Not raced against interrupts: giving up on this request could leave a
-    // job on the server whose id cfmpeg never learned.
-    let job = match api.create_job(&create_job_request).await {
-        Ok(job) => job,
-        Err(error) if should_fallback_on_create(&error) => {
-            return run_locally_or_fail(ffmpeg_args, fallback, &config, &effective_remote, error)
-                .await;
-        }
-        Err(error) => return Err(error),
-    };
-
-    eprintln!("  {} job {}", style("->").cyan(), style(&job.job_id).dim());
-    if let Some(size) = describe_job_size(&job.execution) {
-        eprintln!("  {} {size}", style("->").cyan());
-    }
-    eprintln!("  {} starting remote execution", style("->").cyan());
-
-    // Set once the job has completed on the server. From then on a failure is
-    // a failed download of a result that was paid for, never a reason to cancel.
-    let job_completed = Cell::new(false);
-    let work = run_remote_job(
-        &api,
-        &http_client,
-        &job,
-        &parsed,
-        options.no_download,
-        wait_timeout_seconds,
-        &job_completed,
-    );
-    let outcome =
-        job::run_remote_work(&api, &job.job_id, &mut interrupts, &job_completed, work).await;
-
-    match outcome {
-        Ok(JobOutcome::Completed) => Ok(0),
-        Ok(JobOutcome::StartRefused(error)) => {
-            // The job was created but never started; cancelling it makes sure
-            // that nothing stays behind.
-            job::cancel_remote_job(&api, &job.job_id, &mut interrupts).await;
-
-            run_locally_or_fail(ffmpeg_args, fallback, &config, &effective_remote, error).await
-        }
-        Err(error) => {
-            if job_completed.get() {
-                // A second interrupt gives up on listing the outputs.
-                let listing = tokio::select! {
-                    listing = api.get_outputs(&job.job_id) => Some(listing),
-                    _ = interrupts.next() => None,
-                };
-                for line in remaining_output_lines(&job.job_id, listing) {
-                    eprintln!("  {line}");
-                }
-            }
-
-            Err(error)
-        }
     }
 }
 
@@ -244,7 +254,7 @@ async fn run_remote_job(
         .inputs
         .iter()
         .filter_map(|input| match input {
-            Input::LocalFile { path, .. } => Some(path.clone()),
+            Input::LocalFile { path, .. } => Some(path.as_path()),
             Input::Special(_) | Input::Url(_) => None,
         })
         .collect();
@@ -256,7 +266,18 @@ async fn run_remote_job(
         Ok::<(), CfmpegError>(())
     };
 
+    if job.output_delivery.mode == OutputDeliveryMode::ProgressiveBatches
+        && (no_download || parsed.outputs.len() != 1)
+    {
+        return Err(CfmpegError::Protocol(
+            "unexpected progressive delivery plan".into(),
+        ));
+    }
+
     let listing = match job.ingest.mode {
+        IngestMode::Unknown => {
+            return Err(CfmpegError::Protocol("unsupported job ingest mode".into()))
+        }
         IngestMode::DirectStream => {
             let [input_path] = local_inputs.as_slice() else {
                 return Err(CfmpegError::Protocol(
@@ -270,10 +291,17 @@ async fn run_remote_job(
             );
             eprintln!();
 
-            let (listing, ()) = tokio::try_join!(
-                wait_for_job(),
-                stream::stream_input(http_client, &job.ingest, input_path),
-            )?;
+            // The worker can post completion before its HTTP response arrives.
+            // Keep the stream bounded even when the monitor has already returned.
+            let upload = async {
+                tokio::time::timeout(
+                    std::time::Duration::from_secs(wait_timeout_seconds),
+                    stream::stream_input(http_client, &job.ingest, input_path),
+                )
+                .await
+                .map_err(|_| CfmpegError::JobTimeout(wait_timeout_seconds))?
+            };
+            let (listing, ()) = tokio::try_join!(wait_for_job(), upload)?;
             listing
         }
         IngestMode::SegmentedUpload => {
@@ -288,7 +316,7 @@ async fn run_remote_job(
                 style("->").cyan()
             );
             let use_progressive_batches =
-                job.output_delivery.mode == OutputDeliveryMode::ProgressiveBatches && !no_download;
+                job.output_delivery.mode == OutputDeliveryMode::ProgressiveBatches;
 
             if use_progressive_batches {
                 eprintln!(
@@ -345,66 +373,47 @@ async fn run_remote_job(
             ingest_then_wait.await?
         }
         IngestMode::Durable => {
-            if job.uploads.len() < local_inputs.len() {
+            if job.uploads.len() != local_inputs.len() {
                 return Err(CfmpegError::Protocol(
-                    "api returned fewer upload targets than local inputs".to_string(),
+                    "upload target count does not match local inputs".into(),
                 ));
+            }
+            for (path, target) in local_inputs.iter().zip(&job.uploads) {
+                if target.method == UploadMethod::Unknown
+                    || target.filename.trim() != transfer::file_name_or(path, "input").trim()
+                {
+                    return Err(CfmpegError::Protocol(format!(
+                        "unexpected upload target for {}",
+                        path.display()
+                    )));
+                }
             }
 
             let mut multipart_uploads = Vec::new();
-
             if !local_inputs.is_empty() {
                 eprintln!();
-
-                let upload_all = async {
-                    if local_inputs.len() == 1 {
-                        let parts =
-                            upload::upload_file(http_client, &local_inputs[0], &job.uploads[0])
-                                .await?;
-                        let mut completed = Vec::new();
-                        if !parts.is_empty() {
-                            completed.push(CompletedMultipartUpload {
-                                file_id: job.uploads[0].file_id,
-                                parts,
-                            });
-                        }
-                        Ok::<Vec<CompletedMultipartUpload>, CfmpegError>(completed)
-                    } else {
-                        let results: Vec<Result<Option<CompletedMultipartUpload>>> =
-                            futures::stream::iter(local_inputs.iter().zip(&job.uploads))
-                                .map(|(path, target)| async move {
-                                    let parts =
-                                        upload::upload_file(http_client, path, target).await?;
-                                    Ok((!parts.is_empty()).then_some(CompletedMultipartUpload {
-                                        file_id: target.file_id,
-                                        parts,
-                                    }))
-                                })
-                                .buffer_unordered(4)
-                                .collect()
-                                .await;
-
-                        let mut completed = Vec::new();
-                        for result in results {
-                            if let Some(entry) = result? {
-                                completed.push(entry);
-                            }
-                        }
-                        Ok(completed)
+                let warmup = async {
+                    if let Err(error) = prepare.await {
+                        eprintln!("  warning: remote worker warmup failed; continuing with the normal start path.");
+                        eprintln!("  note: {error}");
+                        eprintln!();
                     }
+                    Ok::<(), CfmpegError>(())
                 };
-
-                let (prepare_result, upload_result) = tokio::join!(prepare, upload_all);
-
-                if let Err(error) = prepare_result {
-                    eprintln!(
-                        "  warning: remote worker warmup failed; continuing with the normal start path."
-                    );
-                    eprintln!("  note: {error}");
-                    eprintln!();
-                }
-
-                multipart_uploads = upload_result?;
+                let upload_all = futures::stream::iter(local_inputs.into_iter().zip(&job.uploads))
+                    .map(|(path, target)| async move {
+                        let parts = upload::upload_file(http_client, path, target).await?;
+                        Ok::<_, CfmpegError>((!parts.is_empty()).then_some(
+                            CompletedMultipartUpload {
+                                file_id: target.file_id,
+                                parts,
+                            },
+                        ))
+                    })
+                    .buffer_unordered(4)
+                    .try_filter_map(futures::future::ok)
+                    .try_collect();
+                ((), multipart_uploads) = tokio::try_join!(warmup, upload_all)?;
                 eprintln!();
             }
 
@@ -429,6 +438,11 @@ async fn run_remote_job(
     };
 
     if no_download {
+        if outputs.outputs.is_empty() {
+            return Err(CfmpegError::Protocol(
+                "job completed without any downloadable outputs".into(),
+            ));
+        }
         eprintln!();
         eprintln!(
             "  {} remote outputs are ready. Skipping local download.",
@@ -591,6 +605,30 @@ mod tests {
     use crate::api::JobExecution;
     use crate::error::CfmpegError;
     use crate::remote::RemoteExecutionOptions;
+
+    #[test]
+    fn prewarms_jobs_with_and_without_uploads() {
+        use crate::parser::{Input, Overwrite, ParsedCommand};
+
+        for input in [
+            Input::Url("https://example.test/input.mov".into()),
+            Input::Special("testsrc".into()),
+            Input::LocalFile {
+                path: "input.mov".into(),
+                size: 100,
+            },
+        ] {
+            let parsed = ParsedCommand {
+                inputs: vec![input],
+                outputs: vec![],
+                sandbox_args: vec![],
+                overwrite: Overwrite::Allowed,
+            };
+            let request =
+                super::create_job_request(&parsed, &RemoteExecutionOptions::default(), false);
+            assert_eq!(serde_json::to_value(request).unwrap()["auto_prepare"], true);
+        }
+    }
 
     #[test]
     fn falls_back_for_insufficient_funds_errors() {

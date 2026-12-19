@@ -73,7 +73,7 @@ fn resolve_binary_path(
             .unwrap_or_else(|_| current_exe.to_path_buf());
 
         for candidate in adjacent_binary_candidates(binary_name, &real_exe) {
-            if candidate.is_file() {
+            if is_executable(&candidate) {
                 return Some(candidate);
             }
         }
@@ -101,7 +101,21 @@ fn find_on_path(binary_name: &str, path_env: Option<OsString>) -> Option<PathBuf
 
     env::split_paths(&path_env)
         .map(|directory| directory.join(binary_name))
-        .find(|candidate| candidate.is_file())
+        .find(|candidate| is_executable(candidate))
+}
+
+fn is_executable(path: &Path) -> bool {
+    let Ok(metadata) = path.metadata() else {
+        return false;
+    };
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if metadata.permissions().mode() & 0o111 == 0 {
+            return false;
+        }
+    }
+    metadata.is_file()
 }
 
 #[cfg(test)]
@@ -135,7 +149,7 @@ mod tests {
         let fixture = temp_dir("cfmpeg-bin");
         let current_exe = fixture.join("cfmpeg");
         let helper = fixture.join("ffmpeg");
-        fs::write(&helper, b"binary").expect("write helper");
+        write_binary(&helper);
 
         let resolved = resolve_binary_path("ffmpeg", None, Some(&current_exe), None);
 
@@ -155,7 +169,7 @@ mod tests {
 
         let current_exe = bin_dir.join("cfmpeg");
         let helper = libexec_dir.join("ffmpeg");
-        fs::write(&helper, b"binary").expect("write helper");
+        write_binary(&helper);
 
         let resolved = resolve_binary_path("ffmpeg", None, Some(&current_exe), None);
 
@@ -169,7 +183,7 @@ mod tests {
     fn resolves_from_path_when_no_bundle_exists() {
         let fixture = temp_dir("cfmpeg-path");
         let helper = fixture.join("ffmpeg");
-        fs::write(&helper, b"binary").expect("write helper");
+        write_binary(&helper);
 
         let resolved = resolve_binary_path(
             "ffmpeg",
@@ -192,7 +206,7 @@ mod tests {
         let override_binary = prefix.path().join("override").join("ffmpeg");
         for binary in [&helper, &system, &override_binary] {
             fs::create_dir_all(binary.parent().expect("parent")).expect("create dir");
-            fs::write(binary, b"binary").expect("write binary");
+            write_binary(binary);
         }
         let path_env = || Some(OsString::from(prefix.path().join("system").as_os_str()));
 
@@ -230,7 +244,7 @@ mod tests {
         let system = prefix.path().join("bin").join("ffmpeg");
         for file in [&real_exe, &helper, &system] {
             fs::create_dir_all(file.parent().expect("parent")).expect("create dir");
-            fs::write(file, b"binary").expect("write binary");
+            write_binary(file);
         }
         std::os::unix::fs::symlink(&real_exe, &linked_exe).expect("symlink");
         let path_env = || Some(OsString::from(prefix.path().join("bin").as_os_str()));
@@ -257,7 +271,7 @@ mod tests {
         let current_exe = prefix.path().join("bin").join("cfmpeg");
         let helper = prefix.path().join("libexec").join("ffmpeg");
         fs::create_dir_all(helper.parent().expect("parent")).expect("create dir");
-        fs::write(&helper, b"binary").expect("write binary");
+        write_binary(&helper);
 
         let resolved = super::resolve_user_binary_path(
             "ffmpeg",
@@ -269,10 +283,31 @@ mod tests {
         assert_eq!(resolved, Some(helper));
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn path_search_skips_non_executable_files() {
+        let first = tempfile::tempdir().unwrap();
+        let second = tempfile::tempdir().unwrap();
+        fs::write(first.path().join("ffmpeg"), b"data").unwrap();
+        let executable = second.path().join("ffmpeg");
+        write_binary(&executable);
+        let path = env::join_paths([first.path(), second.path()]).unwrap();
+        assert_eq!(super::find_on_path("ffmpeg", Some(path)), Some(executable));
+    }
+
+    fn write_binary(path: &std::path::Path) {
+        fs::write(path, b"binary").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+    }
+
     fn temp_binary(name: &str) -> PathBuf {
         let directory = temp_dir(name);
         let binary = directory.join("tool");
-        fs::write(&binary, b"binary").expect("write binary");
+        write_binary(&binary);
         binary
     }
 

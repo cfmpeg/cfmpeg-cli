@@ -2,11 +2,8 @@
 """Generate src/ffmpeg_options/table.rs, cfmpeg's table of ffmpeg options.
 
 cfmpeg has to know, for every ffmpeg option, whether the next token is the
-option's argument or an output file. The table is the union of
-
-  * every ffmpeg build described by a dump under scripts/ffmpeg-dumps/, and
-  * the option list cfmpeg <= 0.1.6 maintained by hand, so that nothing that
-    parsed before stops parsing.
+option's argument or an output file. The table combines the builds described
+by the dumps in scripts/ffmpeg-dumps/.
 
 The table is checked in. It is never generated at build time, because
 `cargo install cfmpeg` has to work without ffmpeg installed.
@@ -22,16 +19,8 @@ A dump is a directory with what one ffmpeg build says about itself:
                       to each option
   provenance.txt      optional free text, copied into the table's header
 
-The checked-in dump:
-
-  worker-conda-forge-linux-x64  the remote worker's ffmpeg (conda-forge build,
-                                ffmpeg 8.1.2, linux x86_64), captured and
-                                probed where that ffmpeg is installed. The
-                                table describes this build and no other: an
-                                option that only some other ffmpeg has would
-                                fail on the worker anyway. The worker tracks
-                                ffmpeg 8.x, so refresh this dump and the table
-                                whenever the worker's ffmpeg changes.
+The checked-in worker-linux-x64 dump comes from the same pinned Linux
+image that runs remote jobs. Refresh it when the worker's FFmpeg changes.
 
 How a build is read
 -------------------
@@ -62,10 +51,10 @@ When the worker's ffmpeg has changed, refresh the worker dump first. Run this
 script where the worker's ffmpeg is installed (it needs Python 3.9 or newer
 and nothing else),
 
-    python3 generate-ffmpeg-options.py --capture worker-conda-forge-linux-x64 \\
+    python3 generate-ffmpeg-options.py --capture worker-linux-x64 \\
         --ffmpeg "$(command -v ffmpeg)"
 
-replace scripts/ffmpeg-dumps/worker-conda-forge-linux-x64 with the directory
+replace scripts/ffmpeg-dumps/worker-linux-x64 with the directory
 it wrote, keep its provenance.txt up to date, and run the script without
 arguments. A dump can also be made by hand from the two commands listed under
 "Dumps"; it is then not probed.
@@ -97,34 +86,11 @@ CODEC_SECTION = "AVCodecContext AVOptions:"
 FORMAT_SECTION = "AVFormatContext AVOptions:"
 FILTER_SECTION = "AVFilter AVOptions:"
 
-# `-dec` opens a loopback decoder group; ffmpeg does not list it in its help.
-UNLISTED_OPTIONS = ["dec"]
+# The pinned build accepts both but omits them from its help.
+UNLISTED_OPTIONS = ["dec", "s"]
 
 # `-i` is recognised by cfmpeg's parser itself and never looked up.
 PARSER_OPTIONS = {"i"}
-
-# The option families cfmpeg <= 0.1.6 treated as taking a value. Any of them
-# that no build knows is kept, so it still consumes its argument.
-LEGACY_VALUED_OPTIONS = [
-    "ab", "ac", "acodec", "af", "aframes", "ar", "aspect", "aq", "atag", "b",
-    "bsf", "bufsize", "c", "canvas_size", "ch_layout", "channel_layout",
-    "codec", "color_primaries", "colorspace", "color_trc", "crf", "dcodec",
-    "disposition", "f", "fflags", "filter", "filter_complex",
-    "filter_complex_script", "filter_script", "filter_threads", "framerate",
-    "frames", "fpsmax", "fs", "g", "guess_layout_max", "hls_list_size",
-    "hls_segment_filename", "hls_time", "hwaccel", "hwaccel_device",
-    "hwaccel_output_format", "itsscale", "itsoffset", "keyint_min", "lavfi",
-    "level", "loglevel", "map", "map_chapters", "map_metadata",
-    "max_muxing_queue_size", "maxrate", "metadata", "minrate", "movflags",
-    "muxdelay", "muxpreload", "pass", "passlogfile", "pix_fmt", "preset",
-    "pre", "profile", "q", "qscale", "qp", "r", "rc-lookahead", "readrate",
-    "readrate_catchup", "readrate_initial_burst", "s", "sample_fmt",
-    "sc_threshold", "scodec", "segment_list", "segment_time", "spatial-aq",
-    "spre", "ss", "sseof", "start_number", "stats_period", "stream_loop", "t",
-    "tag", "temporal-aq", "threads", "thread_queue_size", "timecode",
-    "timestamp", "to", "tune", "vcodec", "vf", "vframes", "vpre", "vtag",
-    "video_size", "vsync",
-]
 
 NATIVE_OPTION = re.compile(r"^-(\S+)(\s+<)?")
 EXECUTABLE_STRING = re.compile(rb"(?:^|\x00)([A-Za-z0-9_?][A-Za-z0-9_?-]{0,40})(?=\x00)")
@@ -224,22 +190,15 @@ def main() -> int:
                 raise SystemExit(f"the help texts disagree about -{name}")
     native.update(from_help_text)
 
-    legacy_only = sorted(
-        name for name in LEGACY_VALUED_OPTIONS if name not in native and name not in av
-    )
-    for name in legacy_only:
-        native[name] = "Value"
-
     args.output.parent.mkdir(parents=True, exist_ok=True)
     args.output.write_text(
-        render([build.source for build in builds], native, av, sorted(from_help_text), legacy_only),
+        render([build.source for build in builds], native, av, sorted(from_help_text)),
         encoding="ascii",
     )
 
     print(f"wrote {args.output}")
     print(f"  {len(native)} ffmpeg options, {len(av)} AVOptions")
     print(f"  arity read from the help text: {', '.join(sorted(from_help_text)) or 'none'}")
-    print(f"  kept from the hand-written list only: {', '.join(legacy_only) or 'none'}")
 
     return 0
 
@@ -251,6 +210,7 @@ def capture(ffmpeg: str, directory: pathlib.Path) -> None:
     describe(version_text, help_text, probed, [])
 
     command_line_help = help_text[: help_text.index(f"\n{FILTER_SECTION}\n")]
+    command_line_help = "\n".join(line.rstrip() for line in command_line_help.split("\n"))
     directory.mkdir(parents=True, exist_ok=True)
     (directory / "version.txt").write_text(version_text, encoding="utf-8")
     (directory / "help-full.txt").write_text(
@@ -301,10 +261,8 @@ def read_dump(directory: pathlib.Path) -> Build:
     )
 
 
-def describe(
-    version_text: str, help_text: str, probed: dict[str, str] | None, provenance: list[str]
-) -> Build:
-    """Combine what a build prints with how it reacted to probes, if it was probed."""
+def check_version(version_text: str) -> str:
+    """Reject incompatible builds before starting any option probes."""
     version_lines = version_text.splitlines()
     version_line = version_lines[0] if version_lines else ""
     version = re.match(r"ffmpeg version n?(\d+)", version_line)
@@ -312,7 +270,15 @@ def describe(
         raise SystemExit(
             f"expected ffmpeg {REQUIRED_MAJOR_VERSION}.x, found: {version_line}"
         )
+    return version_line
 
+
+def describe(
+    version_text: str, help_text: str, probed: dict[str, str] | None, provenance: list[str]
+) -> Build:
+    """Combine what a build prints with how it reacted to probes, if it was probed."""
+    version_line = check_version(version_text)
+    version_lines = version_text.splitlines()
     info, listed, av_scopes = parse_help(help_text)
     probed = probed or {}
 
@@ -352,14 +318,19 @@ def describe(
 
 def interrogate(ffmpeg: str) -> tuple[str, str, dict[str, str]]:
     """Return the version text, the full help and the probe results of a live ffmpeg."""
+    path = shutil.which(ffmpeg)
+    if path is None:
+        raise SystemExit(f"{ffmpeg} was not found")
+    # Probes change working directory, so resolve relative paths up front.
+    ffmpeg = str(pathlib.Path(path).absolute())
     version_text = run(ffmpeg, ["-hide_banner", "-version"], cwd=None)
+    check_version(version_text)
     help_text = run(ffmpeg, ["-hide_banner", "-h", "full"], cwd=None)
     info, listed, av_scopes = parse_help(help_text)
     unlisted = [
         name
         for name in [
             *UNLISTED_OPTIONS,
-            *LEGACY_VALUED_OPTIONS,
             *executable_strings(ffmpeg),
         ]
         if name not in info and name not in listed and name not in PARSER_OPTIONS
@@ -469,10 +440,7 @@ def probe_all(ffmpeg: str, commands: dict[str, list[str]], scratch: str) -> dict
 
 def executable_strings(ffmpeg: str) -> list[str]:
     """Return the option-like strings stored in the ffmpeg executable."""
-    path = shutil.which(ffmpeg)
-    if path is None:
-        raise SystemExit(f"{ffmpeg} was not found")
-    data = pathlib.Path(path).read_bytes()
+    data = pathlib.Path(ffmpeg).read_bytes()
     return sorted(
         {match.group(1).decode("ascii") for match in EXECUTABLE_STRING.finditer(data)}
     )
@@ -518,7 +486,6 @@ def render(
     native: dict[str, str],
     av: dict[str, str],
     from_help_text: list[str],
-    legacy_only: list[str],
 ) -> str:
     def entries(table: dict[str, str]) -> str:
         return "".join(
@@ -534,8 +501,6 @@ def render(
         "// Whether these take an argument was read from the help text, because no\n"
         f"// probed build has them: {', '.join(from_help_text) or 'none'}\n"
         "//\n"
-        "// Kept from the hand-written list of cfmpeg <= 0.1.6 although no source build\n"
-        f"// knows them: {', '.join(legacy_only) or 'none'}\n"
         "\n"
         "use super::AvScope::{self, CodecGeneric, CodecPrivate, Exact};\n"
         "use super::NativeKind::{self, Bool, Flag, Info, Value};\n"

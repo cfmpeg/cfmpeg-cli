@@ -39,11 +39,13 @@ impl Config {
     pub fn load() -> Result<Self> {
         let path = Self::config_path()?;
 
-        if !path.exists() {
-            return Ok(Self::default());
-        }
-
-        let contents = std::fs::read_to_string(&path)?;
+        let contents = match std::fs::read_to_string(&path) {
+            Ok(contents) => contents,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(Self::default())
+            }
+            Err(error) => return Err(error.into()),
+        };
 
         toml::from_str(&contents).map_err(|error| {
             CfmpegError::Config(format!("failed to parse {}: {error}", path.display()))
@@ -74,7 +76,13 @@ impl Config {
     }
 
     pub fn api_key(&self) -> Option<String> {
-        option_from_env("CFMPEG_API_KEY").or_else(|| self.api_key.clone())
+        option_from_env("CFMPEG_API_KEY").or_else(|| {
+            self.api_key
+                .as_deref()
+                .map(str::trim)
+                .filter(|key| !key.is_empty())
+                .map(str::to_owned)
+        })
     }
 
     pub fn api_key_from_env() -> bool {
@@ -129,7 +137,7 @@ impl Config {
                 .transpose()?,
         };
 
-        Ok(RemoteExecutionOptions {
+        let remote = RemoteExecutionOptions {
             profile,
             cpu: option_from_env("CFMPEG_REMOTE_CPU")
                 .map(|value| parse_cpu_cores(&value))
@@ -144,7 +152,9 @@ impl Config {
                 .transpose()?
                 .or(self.remote_timeout_seconds),
             strict_remote: false,
-        })
+        };
+        remote.validate_resources()?;
+        Ok(remote)
     }
 
     fn config_dir() -> Result<PathBuf> {

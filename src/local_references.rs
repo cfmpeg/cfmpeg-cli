@@ -97,15 +97,17 @@ pub fn ensure_option_works_remotely(arg: &str, name: &str, value: Option<&str>) 
         "fpre" | "pre" | "vpre" | "apre" | "spre" => {
             Some("it reads a local preset file, which the worker never receives")
         }
-        "sdp_file" | "vstats" | "vstats_file" | "dump_attachment" | "stats_enc_pre"
+        "report" | "sdp_file" | "vstats" | "vstats_file" | "dump_attachment" | "stats_enc_pre"
         | "stats_enc_post" | "stats_mux_pre" | "print_graphs_file" => {
             Some("it writes a side file on the worker, and only the output files are returned")
         }
-        // Progress sent to a pipe or a URL is not a file that would be lost.
-        "progress"
-            if value.is_some_and(|target| {
-                target != "-" && !target.starts_with("pipe:") && !target.contains("://")
-            }) =>
+        "protocol_whitelist" | "protocol_blacklist" => {
+            Some("the worker does not support custom protocol lists")
+        }
+        "progress" if value.is_some_and(|target| target.contains("://")) => {
+            Some("the worker only accepts URLs as inputs, not as progress destinations")
+        }
+        "progress" if value.is_some_and(|target| target != "-" && !target.starts_with("pipe:")) =>
         {
             Some("it writes the progress to a file on the worker, and only the output files are returned")
         }
@@ -168,8 +170,13 @@ pub fn ensure_graph_works_remotely(arg: &str, graph: &str) -> Result<()> {
                 continue;
             };
 
-            // A URL is fetched by the worker itself.
-            if !path.is_empty() && !path.contains("://") {
+            if path.contains("://") {
+                return Err(CfmpegError::UnsupportedOption {
+                    option: arg.to_string(),
+                    reason: format!("the worker cannot fetch a URL embedded in the `{name}` filter; declare it as a separate `-i` input"),
+                });
+            }
+            if !path.is_empty() {
                 return Err(CfmpegError::UnsupportedOption {
                     option: arg.to_string(),
                     reason: format!(
@@ -235,9 +242,13 @@ mod tests {
             ("sdp_file", Some("stream.sdp")),
             ("vstats_file", Some("stats.log")),
             ("vstats", None),
+            ("report", None),
             ("dump_attachment", Some("font.ttf")),
             ("stats_enc_pre", Some("enc.log")),
             ("progress", Some("progress.txt")),
+            ("progress", Some("https://example.com/progress")),
+            ("protocol_whitelist", Some("file")),
+            ("protocol_blacklist", Some("file")),
             ("progress", Some("/tmp/progress.txt")),
         ] {
             assert!(refusal(name, value).is_some(), "-{name} {value:?}");
@@ -263,7 +274,6 @@ mod tests {
             ("stats", None),
             ("progress", Some("-")),
             ("progress", Some("pipe:1")),
-            ("progress", Some("https://example.com/progress")),
             ("map_metadata", Some("0")),
             ("vf", Some("scale=1280:-2")),
         ] {
@@ -365,8 +375,6 @@ mod tests {
             // escaped separators stay inside one argument
             "select='eq(n\\,0)',scale=640:-2",
             "drawtext=text=a\\:b\\,subtitles=c",
-            // the worker can fetch a URL itself
-            "movie=https\\://example.com/logo.png[wm];[0:v][wm]overlay",
             "",
         ] {
             assert!(
@@ -374,6 +382,13 @@ mod tests {
                 "{graph} should be accepted"
             );
         }
+    }
+
+    #[test]
+    fn rejects_urls_embedded_in_file_filters() {
+        let error = ensure_graph_works_remotely("-vf", r"movie=https\://example.com/logo.png[wm]")
+            .unwrap_err();
+        assert!(error.to_string().contains("separate `-i` input"));
     }
 
     #[test]

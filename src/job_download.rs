@@ -39,6 +39,11 @@ pub async fn run(job_id: &str, paths: &[PathBuf], overwrite: Overwrite) -> Resul
             }
             other => other,
         })?;
+    if job.job_id != job_id {
+        return Err(CfmpegError::Protocol(format!(
+            "unexpected job id in status for {job_id}"
+        )));
+    }
     match job.status {
         JobState::Completed => {}
         JobState::Failed => {
@@ -79,15 +84,7 @@ pub async fn run(job_id: &str, paths: &[PathBuf], overwrite: Overwrite) -> Resul
         listing
             .batches
             .first()
-            .map(|batch| match batch.filename.split_once(".batch_") {
-                Some((stem, rest)) => {
-                    format!(
-                        "{stem}{}",
-                        rest.trim_start_matches(|c: char| c.is_ascii_digit())
-                    )
-                }
-                None => batch.filename.clone(),
-            })
+            .map(|batch| batch_output_name(&batch.filename, batch.index))
             .into_iter()
             .collect()
     } else {
@@ -149,4 +146,35 @@ pub async fn run(job_id: &str, paths: &[PathBuf], overwrite: Overwrite) -> Resul
     }
 
     Ok(outputs)
+}
+
+fn batch_output_name(filename: &str, index: u32) -> String {
+    let Some((stem, extension)) = filename.rsplit_once('.') else {
+        return filename.to_owned();
+    };
+    match stem.strip_suffix(&format!(".batch_{index:05}")) {
+        Some(name) => format!("{name}.{extension}"),
+        None => filename.to_owned(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::batch_output_name;
+
+    #[test]
+    fn restores_only_the_stored_batch_suffix() {
+        assert_eq!(
+            batch_output_name("output_0.batch_00000.mp4", 0),
+            "output_0.mp4"
+        );
+        assert_eq!(
+            batch_output_name("film.batch_2.batch_100001.mp4", 100001),
+            "film.batch_2.mp4"
+        );
+        assert_eq!(
+            batch_output_name("film.batch_cut.mp4", 1),
+            "film.batch_cut.mp4"
+        );
+    }
 }
