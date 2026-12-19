@@ -1419,10 +1419,11 @@ exit 1
 }
 
 #[test]
-fn readme_uses_the_cfmpeg_homebrew_namespace() {
+fn readme_offers_the_public_installer_without_requiring_the_unpublished_tap() {
     let readme = repo_file("README.md");
 
-    assert!(readme.contains("\nbrew install cfmpeg/tap/cfmpeg\n"));
+    assert!(readme.contains("cfmpeg/homebrew-tap"));
+    assert!(!readme.contains("brew install cfmpeg/tap/cfmpeg"));
     assert!(!readme.contains("brew tap "));
     assert!(readme.contains("\ncurl -fsSL https://cfmpeg.com/install | sh\n"));
 }

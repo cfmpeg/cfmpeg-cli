@@ -11,11 +11,8 @@ Transfer time counts toward the time you wait. A short clip may finish sooner on
 ## Install
 
 ```bash
-# macOS and Linux: install script
+# macOS and Linux with glibc
 curl -fsSL https://cfmpeg.com/install | sh
-
-# macOS and Linux: Homebrew
-brew install cfmpeg/tap/cfmpeg
 
 # From source
 cargo install cfmpeg
@@ -295,7 +292,7 @@ The first command runs a temporary container using the worker's pinned FFmpeg bu
 
 ## Releases
 
-Homebrew releases are published from GitHub Actions to `cfmpeg/homebrew-tap` using the release workflows in `.github/workflows/`.
+The release workflow targets `cfmpeg/homebrew-tap`. Verify that the tap is public and that its formula passes the installation smoke test before listing Homebrew as an install option.
 
 ## License
 
