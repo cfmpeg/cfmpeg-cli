@@ -19,6 +19,8 @@ pub struct ApiClient {
 #[derive(Debug, Serialize)]
 pub struct CreateJobRequest {
     pub auto_prepare: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub allow_segmented_upload: bool,
     pub ffmpeg_args: Vec<String>,
     pub inputs: Vec<JobInput>,
     pub outputs: Vec<String>,
@@ -118,7 +120,6 @@ pub enum IngestMode {
 #[serde(rename_all = "snake_case")]
 pub enum StreamStrategy {
     Passthrough,
-    CopyRemux,
     #[serde(other)]
     Unknown,
 }
@@ -961,7 +962,7 @@ mod tests {
                     "stream_url": "https://worker.example.test/stream-highcpu",
                     "claim_url": "https://app.example.test/v1/callbacks/jobs/job_123/stream-claim",
                     "input_format": "mpegts",
-                    "stream_strategy": "copy_remux"
+                    "stream_strategy": "passthrough"
                 }
             }"#,
         )
@@ -970,7 +971,7 @@ mod tests {
         assert_eq!(response.ingest.mode, IngestMode::DirectStream);
         assert_eq!(
             response.ingest.stream_strategy,
-            Some(StreamStrategy::CopyRemux)
+            Some(StreamStrategy::Passthrough)
         );
         assert_eq!(
             response.ingest.stream_url.as_deref(),

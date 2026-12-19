@@ -17,9 +17,11 @@ use reqwest::Client;
 use std::cell::Cell;
 
 /// cfmpeg's own flags for an encode run.
+#[derive(Default)]
 pub(super) struct EncodeOptions {
     pub(super) force_local: bool,
     pub(super) no_download: bool,
+    pub(super) allow_segmented_upload: bool,
     pub(super) allow_fallback: bool,
     pub(super) remote: RemoteExecutionOptions,
 }
@@ -77,7 +79,7 @@ pub(super) async fn run(ffmpeg_args: &[String], options: EncodeOptions) -> Resul
 
     let http_client = transfer::streaming_client()?;
 
-    let create_job_request = create_job_request(&parsed, &effective_remote, options.no_download);
+    let create_job_request = create_job_request(&parsed, &effective_remote, &options);
     let mut interrupts = Interrupts::listen()?;
     // Not raced against interrupts: giving up on this request could leave a
     // job on the server whose id cfmpeg never learned.
@@ -108,7 +110,7 @@ pub(super) async fn run(ffmpeg_args: &[String], options: EncodeOptions) -> Resul
         &http_client,
         &job,
         &parsed,
-        options.no_download,
+        &options,
         wait_timeout_seconds,
         &job_completed,
     );
@@ -148,7 +150,7 @@ pub(super) async fn run(ffmpeg_args: &[String], options: EncodeOptions) -> Resul
 fn create_job_request(
     parsed: &ParsedCommand,
     effective_remote: &RemoteExecutionOptions,
-    no_download: bool,
+    options: &EncodeOptions,
 ) -> CreateJobRequest {
     let job_inputs: Vec<JobInput> = parsed
         .inputs
@@ -184,14 +186,16 @@ fn create_job_request(
     CreateJobRequest {
         ffmpeg_args: parsed.sandbox_args.clone(),
         auto_prepare: true,
+        allow_segmented_upload: options.allow_segmented_upload,
         inputs: job_inputs,
         outputs,
         execution: effective_remote.clone(),
-        output_delivery: (!no_download && parsed.outputs.len() == 1).then_some(
-            OutputDeliveryRequest {
+        output_delivery: (options.allow_segmented_upload
+            && !options.no_download
+            && parsed.outputs.len() == 1)
+            .then_some(OutputDeliveryRequest {
                 mode: OutputDeliveryMode::ProgressiveBatches,
-            },
-        ),
+            }),
     }
 }
 
@@ -238,10 +242,16 @@ async fn run_remote_job(
     http_client: &Client,
     job: &CreateJobResponse,
     parsed: &ParsedCommand,
-    no_download: bool,
+    options: &EncodeOptions,
     wait_timeout_seconds: u64,
     job_completed: &Cell<bool>,
 ) -> Result<JobOutcome> {
+    if job.ingest.mode == IngestMode::SegmentedUpload && !options.allow_segmented_upload {
+        return Err(CfmpegError::Protocol(
+            "server requested segmented upload without --cf-segmented-upload".into(),
+        ));
+    }
+
     let wait_for_job = || async move {
         let finished =
             job::wait_for_completion(api, http_client, &job.job_id, wait_timeout_seconds).await;
@@ -267,7 +277,7 @@ async fn run_remote_job(
     };
 
     if job.output_delivery.mode == OutputDeliveryMode::ProgressiveBatches
-        && (no_download || parsed.outputs.len() != 1)
+        && (options.no_download || parsed.outputs.len() != 1)
     {
         return Err(CfmpegError::Protocol(
             "unexpected progressive delivery plan".into(),
@@ -437,7 +447,7 @@ async fn run_remote_job(
         None => api.get_outputs(&job.job_id).await?,
     };
 
-    if no_download {
+    if options.no_download {
         if outputs.outputs.is_empty() {
             return Err(CfmpegError::Protocol(
                 "job completed without any downloadable outputs".into(),
@@ -624,10 +634,53 @@ mod tests {
                 sandbox_args: vec![],
                 overwrite: Overwrite::Allowed,
             };
-            let request =
-                super::create_job_request(&parsed, &RemoteExecutionOptions::default(), false);
+            let request = super::create_job_request(
+                &parsed,
+                &RemoteExecutionOptions::default(),
+                &super::EncodeOptions::default(),
+            );
             assert_eq!(serde_json::to_value(request).unwrap()["auto_prepare"], true);
         }
+    }
+
+    #[test]
+    fn segmented_upload_and_progressive_delivery_require_opt_in() {
+        let mut parsed = crate::parser::parse_ffmpeg_args(&[
+            "-i".into(),
+            "https://example.test/input.mov".into(),
+            "out.mp4".into(),
+        ])
+        .unwrap();
+        let mut options = super::EncodeOptions::default();
+        let payload = |parsed: &crate::parser::ParsedCommand, options: &super::EncodeOptions| {
+            serde_json::to_value(super::create_job_request(parsed, &options.remote, options))
+                .unwrap()
+        };
+        let default = payload(&parsed, &options);
+        assert!(default.get("allow_segmented_upload").is_none());
+        assert!(default.get("output_delivery").is_none());
+
+        options.allow_segmented_upload = true;
+        let opted_in = payload(&parsed, &options);
+        assert_eq!(opted_in["allow_segmented_upload"], true);
+        assert_eq!(opted_in["output_delivery"]["mode"], "progressive_batches");
+        assert!(opted_in.get("execution").is_none());
+
+        options.remote.cpu = Some(8);
+        options.no_download = true;
+        let cloud_only = payload(&parsed, &options);
+        assert_eq!(cloud_only["allow_segmented_upload"], true);
+        assert_eq!(cloud_only["execution"], serde_json::json!({"cpu": 8}));
+        assert!(cloud_only.get("output_delivery").is_none());
+
+        options.no_download = false;
+        parsed.outputs.push(crate::parser::Output {
+            path: "second.mp4".into(),
+            remote_name: "output_1.mp4".into(),
+        });
+        let multiple = payload(&parsed, &options);
+        assert_eq!(multiple["allow_segmented_upload"], true);
+        assert!(multiple.get("output_delivery").is_none());
     }
 
     #[test]

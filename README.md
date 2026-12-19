@@ -46,7 +46,7 @@ The musl archives are statically linked for Alpine and other images without glib
 
 On Windows, extract `cfmpeg-windows-x64.zip` and add its `bin` folder to your `PATH`.
 
-Prebuilt releases bundle a helper `ffmpeg` binary, used for direct-stream remuxing, segmented uploads, and joining progressive output batches, and for local runs only when no other ffmpeg is installed.
+Prebuilt releases bundle a helper `ffmpeg` binary, used for optional segmented uploads, joining progressive output batches, and local runs when no other ffmpeg is installed.
 If you install from source instead, keep `ffmpeg` available on `PATH` or point cfmpeg at an explicit helper with `CFMPEG_FFMPEG_BINARY`.
 
 ## Quick Start
@@ -167,6 +167,7 @@ Environment variables override the config file:
 | `--allow-fallback` | Run local ffmpeg when cloud execution is unavailable |
 | `--remote` | Require cloud execution; never fall back, even when the config allows it |
 | `--no-download` | Leave outputs in cloud storage and print signed URLs |
+| `--cf-segmented-upload` | Allow [experimental segmented uploads](#experimental-segmented-uploads) |
 | `--cf-profile <balanced\|highcpu>` | Remote execution profile |
 | `--cf-cpu <cores>` | Remote CPU cores, 1 to 64 |
 | `--cf-memory <size>` | Remote memory from 128 MiB to 256 GiB, e.g. `4096`, `512m`, `16g` |
@@ -175,6 +176,12 @@ Environment variables override the config file:
 | `cfmpeg download [-y\|-n] <job_id> [paths...]` | Download the outputs of a finished job again |
 
 Any `--cf-*` flag also implies `--remote`, unless `--allow-fallback` is given on the same command line.
+
+### Experimental segmented uploads
+
+By default, cfmpeg can upload large files in parallel by sending byte ranges of the original file. You don't need a flag for that.
+
+Pass `--cf-segmented-upload` to let cfmpeg cut eligible media into segments so encoding can start while the rest uploads. Each cut can add a small delay to AAC audio. Those delays can add up, and you may lose chapter markers. Leave the flag off if timing or chapters matter.
 
 ## Usage & Billing
 

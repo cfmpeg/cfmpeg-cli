@@ -37,6 +37,7 @@ struct Scenario {
     final_batch_count: Option<u32>,
     /// Status of `POST /stream`, the direct stream upload.
     stream: u16,
+    expected_mp4: Option<&'static [u8]>,
     /// Status and body of `POST /v1/jobs/job_1/start`.
     start: (u16, &'static str),
     /// Whether the retention period of the outputs has passed.
@@ -81,6 +82,7 @@ impl Default for Scenario {
             #[cfg(unix)]
             final_batch_count: None,
             stream: 200,
+            expected_mp4: None,
             start: (200, r#"{"job_id":"job_1","status":"queued"}"#),
             outputs_expired: false,
         }
@@ -141,12 +143,16 @@ fn serve(stream: TcpStream, scenario: &Scenario, origin: &str, requests: &Mutex<
 
     let mut content_length = 0usize;
     let mut chunked = false;
+    let mut mp4_type = false;
     loop {
         let mut header = String::new();
         if reader.read_line(&mut header).unwrap_or(0) == 0 || header.trim().is_empty() {
             break;
         }
         if let Some((name, value)) = header.split_once(':') {
+            if name.eq_ignore_ascii_case("content-type") {
+                mp4_type = value.trim() == "video/mp4";
+            }
             if name.eq_ignore_ascii_case("content-length") {
                 content_length = value.trim().parse().unwrap_or(0);
             }
@@ -167,6 +173,12 @@ fn serve(stream: TcpStream, scenario: &Scenario, origin: &str, requests: &Mutex<
         let mut body = vec![0u8; content_length + if chunked { 2 } else { 0 }];
         if reader.read_exact(&mut body).is_err() {
             return;
+        }
+        if request_line.starts_with("POST /stream ") {
+            if let Some(original) = scenario.expected_mp4 {
+                assert!(!chunked && mp4_type);
+                assert_eq!(body, original);
+            }
         }
         if !chunked || content_length == 0 {
             break;
@@ -742,6 +754,34 @@ fn insufficient_balance_is_an_error_that_names_the_fallback_flags() {
 }
 
 #[test]
+fn unexpected_segmented_upload_cancels_before_preparation_or_transfer() {
+    let api = MockApi::start(Scenario {
+        create: (
+            200,
+            r#"{"job_id":"job_1","ingest":{"mode":"segmented_upload","segment_duration_seconds":90}}"#,
+        ),
+        ..Scenario::default()
+    });
+    let (config, outputs) = workspace();
+    let input = config.path().join("input.mov");
+    fs::write(&input, b"local input").unwrap();
+    let output = cfmpeg(&api.api_base(), config.path())
+        .args(["--cf-cpu=8", "-i"])
+        .arg(input)
+        .arg(outputs.path().join("out.mp4"))
+        .output()
+        .unwrap();
+
+    assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
+    assert!(stderr(&output).contains("without --cf-segmented-upload"));
+    assert_eq!(
+        api.requests(),
+        ["POST /v1/jobs", "POST /v1/jobs/job_1/cancel"]
+    );
+    assert!(file_names(outputs.path()).is_empty());
+}
+
+#[test]
 fn direct_stream_job_uploads_the_input_and_downloads_the_output() {
     let api = MockApi::start(Scenario {
         create: (200, DIRECT_STREAM_JOB),
@@ -764,6 +804,34 @@ fn direct_stream_job_uploads_the_input_and_downloads_the_output() {
     assert!(api.requests().contains(&"POST /stream".to_string()));
     assert_eq!(fs::read(&target).expect("read output"), ENCODED);
     assert_eq!(file_names(outputs.path()), vec!["out.mp4"]);
+}
+
+#[test]
+fn direct_mp4_upload_sends_original_bytes_and_length_without_a_remux() {
+    let original = b"ftyp\0\0mdat...moov";
+    let api = MockApi::start(Scenario {
+        create: (
+            200,
+            r#"{"job_id":"job_1","uploads":[],"ingest":{"mode":"direct_stream","stream_url":"{origin}/stream","claim_url":"{origin}/claim","input_format":"mp4","stream_strategy":"passthrough"}}"#,
+        ),
+        expected_mp4: Some(original),
+        ..Scenario::default()
+    });
+    let (config, outputs) = workspace();
+    let input = config.path().join("input.mp4");
+    fs::write(&input, original).unwrap();
+    let target = outputs.path().join("out.mp4");
+    let output = cfmpeg(&api.api_base(), config.path())
+        .env("CFMPEG_FFMPEG_BINARY", "nonexistent-helper")
+        .arg("-i")
+        .arg(&input)
+        .args(["-c", "copy"])
+        .arg(&target)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert!(api.requests().contains(&"POST /stream".to_string()));
+    assert_eq!(fs::read(target).unwrap(), ENCODED);
 }
 
 #[test]
@@ -1258,7 +1326,7 @@ mod unix {
             .env("CFMPEG_FFMPEG_BINARY", fake_helper_ffmpeg(config.path()))
             .env("CFMPEG_TEST_EXPECT_BATCH_COUNT", "2")
             .env("TMPDIR", scratch.path())
-            .arg("-i")
+            .args(["--cf-segmented-upload", "-i"])
             .arg(&input)
             .arg(&target)
             .output()
@@ -1413,7 +1481,7 @@ mod unix {
         let child = cfmpeg(&api.api_base(), config.path())
             .env("CFMPEG_FFMPEG_BINARY", fake_helper_ffmpeg(config.path()))
             .env("TMPDIR", scratch.path())
-            .arg("-i")
+            .args(["--cf-segmented-upload", "-i"])
             .arg(&input)
             .arg(outputs.path().join("out.mp4"))
             .spawn()

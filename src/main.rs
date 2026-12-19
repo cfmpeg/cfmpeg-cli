@@ -75,6 +75,7 @@ async fn run() -> Result<i32> {
             ffmpeg_args,
             force_local,
             no_download,
+            allow_segmented_upload,
             allow_fallback,
             remote,
         } => {
@@ -83,6 +84,7 @@ async fn run() -> Result<i32> {
                 encode::EncodeOptions {
                     force_local,
                     no_download,
+                    allow_segmented_upload,
                     allow_fallback,
                     remote,
                 },

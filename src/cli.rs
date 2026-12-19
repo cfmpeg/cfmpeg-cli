@@ -23,6 +23,7 @@ pub enum Command {
         ffmpeg_args: Vec<String>,
         force_local: bool,
         no_download: bool,
+        allow_segmented_upload: bool,
         allow_fallback: bool,
         remote: RemoteExecutionOptions,
     },
@@ -64,7 +65,7 @@ fn help_text(topic: HelpTopic) -> &'static str {
             "cfmpeg\n",
             "\n",
             "Usage:\n",
-            "  cfmpeg [--local|--remote|--allow-fallback] [--no-download] [--cf-profile <value>] [--cf-cpu <cores>] [--cf-memory <size>] [--cf-timeout <duration>] <ffmpeg args...>\n",
+            "  cfmpeg [--local|--remote|--allow-fallback] [--no-download] [--cf-segmented-upload] [--cf-profile <value>] [--cf-cpu <cores>] [--cf-memory <size>] [--cf-timeout <duration>] <ffmpeg args...>\n",
             "  cfmpeg auth <login|status|logout>\n",
             "  cfmpeg cancel <job_id>\n",
             "  cfmpeg download [-y|-n] <job_id> [output paths...]\n",
@@ -82,7 +83,10 @@ fn help_text(topic: HelpTopic) -> &'static str {
             "  - Use `--remote` to require cloud execution even when fallback is enabled in the config.\n",
             "  - Ctrl-C cancels the remote job. Outputs are written atomically; `-n` never overwrites.\n",
             "  - `--no-download` requires cloud execution and prints signed URLs without writing local files.\n",
-            "  - Use `--cf-*` flags to request remote execution resources without changing ffmpeg arguments.\n",
+            "  - `--cf-*` flags require cloud execution unless you also pass `--allow-fallback`.\n",
+            "  - `--cf-segmented-upload` lets cfmpeg split local media before upload (experimental).\n",
+            "    AAC timing can drift at each cut and chapters may be lost. Parallel multipart uploads\n",
+            "    work without this flag.\n",
             "  - Use `cfmpeg --help` or `cfmpeg help` for CLI help.\n",
             "\n",
             "Examples:\n",
@@ -333,6 +337,7 @@ fn help_topic(topic: &str) -> Option<HelpTopic> {
 fn parse_passthrough(raw_args: Vec<String>) -> Result<Command> {
     let mut force_local = false;
     let mut no_download = false;
+    let mut allow_segmented_upload = false;
     let mut force_remote = false;
     let mut allow_fallback = false;
     let mut ffmpeg_args = Vec::with_capacity(raw_args.len());
@@ -361,6 +366,12 @@ fn parse_passthrough(raw_args: Vec<String>) -> Result<Command> {
                         .ok_or_else(|| CfmpegError::ParseError(format!("{flag} requires a value")))
                 };
                 match flag {
+                    "--cf-segmented-upload" => {
+                        if inline.is_some() {
+                            return Err(CfmpegError::ParseError(format!("{flag} takes no value")));
+                        }
+                        allow_segmented_upload = true;
+                    }
                     "--cf-profile" => remote.profile = Some(parse_profile(&value()?)?),
                     "--cf-cpu" => remote.cpu = Some(parse_cpu_cores(&value()?)?),
                     "--cf-memory" => remote.memory_mb = Some(parse_memory_mb(&value()?)?),
@@ -425,7 +436,8 @@ fn parse_passthrough(raw_args: Vec<String>) -> Result<Command> {
         ));
     }
 
-    if force_local && !remote.is_empty() {
+    let has_remote_flags = allow_segmented_upload || !remote.is_empty();
+    if force_local && has_remote_flags {
         return Err(CfmpegError::ParseError(
             "--cf-* flags cannot be used together with --local".to_string(),
         ));
@@ -437,9 +449,7 @@ fn parse_passthrough(raw_args: Vec<String>) -> Result<Command> {
         ));
     }
 
-    // Asking for remote resources means asking for a remote run, unless the
-    // same command line explicitly allows the fallback.
-    if !remote.is_empty() && !allow_fallback {
+    if has_remote_flags && !allow_fallback {
         remote.strict_remote = true;
     }
 
@@ -447,6 +457,7 @@ fn parse_passthrough(raw_args: Vec<String>) -> Result<Command> {
         ffmpeg_args,
         force_local,
         no_download,
+        allow_segmented_upload,
         allow_fallback,
         remote,
     })
@@ -458,6 +469,7 @@ fn suggested_cfmpeg_flag(arg: &str) -> Option<&'static str> {
         "--remote",
         "--allow-fallback",
         "--no-download",
+        "--cf-segmented-upload",
         "--cf-profile",
         "--cf-cpu",
         "--cf-memory",
@@ -534,6 +546,7 @@ mod tests {
                 ffmpeg_args: args(&["-i", "input.mov", "output.mp4"]),
                 force_local: true,
                 no_download: false,
+                allow_segmented_upload: false,
                 allow_fallback: false,
                 remote: RemoteExecutionOptions::default(),
             }
@@ -561,6 +574,7 @@ mod tests {
                 ffmpeg_args: args(&["-i", "input.mov", "output.mp4"]),
                 force_local: false,
                 no_download: false,
+                allow_segmented_upload: false,
                 allow_fallback: false,
                 remote: RemoteExecutionOptions {
                     profile: Some(PROFILE_HIGHCPU.to_string()),
@@ -571,6 +585,34 @@ mod tests {
                 },
             }
         );
+    }
+
+    #[test]
+    fn segmented_upload_follows_remote_flag_rules() {
+        for (extra, strict) in [
+            ("", true),
+            ("--allow-fallback", false),
+            ("--no-download", true),
+        ] {
+            let mut raw = args(&["--cf-segmented-upload", "-i", "input.mov", "out.mp4"]);
+            if !extra.is_empty() {
+                raw.push(extra.into());
+            }
+            let Command::Encode {
+                ffmpeg_args,
+                remote,
+                allow_segmented_upload,
+                ..
+            } = parse_args(raw).unwrap()
+            else {
+                panic!("expected encode")
+            };
+            assert!(allow_segmented_upload);
+            assert_eq!(remote.strict_remote, strict);
+            assert_eq!(ffmpeg_args, ["-i", "input.mov", "out.mp4"]);
+        }
+        assert!(parse_args(args(&["--local", "--cf-segmented-upload", "out.mp4"])).is_err());
+        assert!(parse_args(args(&["--cf-segmented-upload=false", "out.mp4"])).is_err());
     }
 
     #[test]
@@ -720,6 +762,7 @@ mod tests {
                 ffmpeg_args: args(&["--codecs", "output.txt"]),
                 force_local: false,
                 no_download: false,
+                allow_segmented_upload: false,
                 allow_fallback: false,
                 remote: RemoteExecutionOptions::default(),
             }
@@ -766,6 +809,7 @@ mod tests {
                 ffmpeg_args: args(&["-i", "input.mov", "output.mp4"]),
                 force_local: false,
                 no_download: false,
+                allow_segmented_upload: false,
                 allow_fallback: false,
                 remote: RemoteExecutionOptions {
                     strict_remote: true,
@@ -786,6 +830,7 @@ mod tests {
                 ffmpeg_args: args(&["-i", "input.mov", "output.mp4"]),
                 force_local: false,
                 no_download: false,
+                allow_segmented_upload: false,
                 allow_fallback: true,
                 remote: RemoteExecutionOptions::default(),
             }
@@ -810,6 +855,7 @@ mod tests {
                 ffmpeg_args: args(&["-i", "input.mov", "output.mp4"]),
                 force_local: false,
                 no_download: false,
+                allow_segmented_upload: false,
                 allow_fallback: true,
                 remote: RemoteExecutionOptions {
                     cpu: Some(8),
@@ -900,6 +946,7 @@ mod tests {
                 ffmpeg_args: args(&["-i", "input.mov", "output.mp4"]),
                 force_local: false,
                 no_download: true,
+                allow_segmented_upload: false,
                 allow_fallback: false,
                 remote: RemoteExecutionOptions {
                     strict_remote: true,

@@ -14,8 +14,9 @@ use indicatif::ProgressBar;
 use reqwest::Client;
 use std::collections::{BTreeSet, VecDeque};
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
-use tokio::process::Command;
+use std::process::{ExitStatus, Stdio};
+use tokio::io::{AsyncRead, AsyncReadExt};
+use tokio::process::{Child, Command};
 
 const MIN_CONCURRENT_SEGMENT_UPLOADS: usize = 2;
 const MAX_CONCURRENT_SEGMENT_UPLOADS: usize = 8;
@@ -127,7 +128,7 @@ pub async fn upload_segmented_file(
         // An interrupted upload must not leave the segmenter running.
         .kill_on_drop(true);
 
-    let helper = crate::stream::wait_for_helper(segmenter.spawn()?);
+    let helper = wait_for_helper(segmenter.spawn()?);
     tokio::pin!(helper);
     let mut finalized = false;
     let mut state = SegmentUploadState::default();
@@ -356,6 +357,29 @@ fn segment_upload_concurrency(file_size: u64) -> usize {
     }
 }
 
+/// Drains piped diagnostics while the helper runs so a full pipe cannot block FFmpeg.
+async fn wait_for_helper(mut child: Child) -> Result<(ExitStatus, String)> {
+    let stderr = child.stderr.take().expect("helper stderr is piped");
+    Ok(tokio::try_join!(child.wait(), stderr_tail(stderr))?)
+}
+
+async fn stderr_tail(mut stderr: impl AsyncRead + Unpin) -> std::io::Result<String> {
+    const LIMIT: usize = 8192;
+    let mut tail = Vec::with_capacity(2 * LIMIT);
+    let mut chunk = [0; LIMIT];
+    loop {
+        let len = stderr.read(&mut chunk).await?;
+        if len == 0 {
+            let start = tail.len().saturating_sub(LIMIT);
+            return Ok(String::from_utf8_lossy(&tail[start..]).into_owned());
+        }
+        if tail.len() + len > 2 * LIMIT {
+            tail.drain(..tail.len() - LIMIT);
+        }
+        tail.extend_from_slice(&chunk[..len]);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{ready_segment_paths, segment_upload_concurrency};
@@ -394,6 +418,30 @@ mod tests {
             assert!(headers.contains("content-type: video/mp4\r\n"));
             assert_eq!(body, bytes);
         }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn drains_more_than_a_pipe_of_diagnostics_and_keeps_the_tail() {
+        use std::process::Stdio;
+        use std::time::Duration;
+        let child = tokio::process::Command::new("sh")
+            .args([
+                "-c",
+                "head -c 1048576 /dev/zero >&2; echo last-error >&2; exit 1",
+            ])
+            .stderr(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let (status, detail) =
+            tokio::time::timeout(Duration::from_secs(5), super::wait_for_helper(child))
+                .await
+                .expect("stderr pipe blocked the helper")
+                .unwrap();
+        assert!(!status.success());
+        assert!(detail.ends_with("last-error\n"));
+        assert!(detail.len() < 1048576);
     }
 
     #[test]
