@@ -1,6 +1,6 @@
 [package]
 name = "cfmpeg"
-version = "0.1.6"
+version = "0.2.0"
 edition = "2021"
 description = "Cloud ffmpeg — run ffmpeg commands on powerful remote containers"
 license = "MIT"

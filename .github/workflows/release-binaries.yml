@@ -25,11 +25,11 @@ on:
         default: false
 
 permissions:
-  contents: write
+  contents: read
 
 env:
   FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
-  FFMPEG_HELPER_VERSION: "8.0"
+  FFMPEG_HELPER_VERSION: "8.0.4"
   MUSL_BUILD_IMAGE: rust:alpine
   MUSL_SMOKE_IMAGE: alpine:latest
 
@@ -141,17 +141,7 @@ jobs:
       - name: Verify release archive
         run: python3 scripts/verify-release-archive.py "release/${{ matrix.asset_name }}.tar.gz" --kind dynamic
 
-      - name: Upload to GitHub Release
-        if: ${{ !inputs.dry_run }}
-        uses: softprops/action-gh-release@v2
-        with:
-          tag_name: ${{ needs.prepare.outputs.tag }}
-          files: |
-            release/${{ matrix.asset_name }}.tar.gz
-            release/${{ matrix.asset_name }}.tar.gz.sha256
-
       - name: Keep archive as a workflow artifact
-        if: ${{ inputs.dry_run }}
         uses: actions/upload-artifact@v4
         with:
           name: ${{ matrix.asset_name }}
@@ -236,17 +226,7 @@ jobs:
       - name: Verify release archive
         run: python3 scripts/verify-release-archive.py "release/${{ matrix.asset_name }}.tar.gz" --kind musl
 
-      - name: Upload to GitHub Release
-        if: ${{ !inputs.dry_run }}
-        uses: softprops/action-gh-release@v2
-        with:
-          tag_name: ${{ needs.prepare.outputs.tag }}
-          files: |
-            release/${{ matrix.asset_name }}.tar.gz
-            release/${{ matrix.asset_name }}.tar.gz.sha256
-
       - name: Keep archive as a workflow artifact
-        if: ${{ inputs.dry_run }}
         uses: actions/upload-artifact@v4
         with:
           name: ${{ matrix.asset_name }}
@@ -359,17 +339,7 @@ jobs:
       - name: Verify release archive
         run: python scripts/verify-release-archive.py "release/${ASSET_NAME}.zip" --kind windows
 
-      - name: Upload to GitHub Release
-        if: ${{ !inputs.dry_run }}
-        uses: softprops/action-gh-release@v2
-        with:
-          tag_name: ${{ needs.prepare.outputs.tag }}
-          files: |
-            release/${{ env.ASSET_NAME }}.zip
-            release/${{ env.ASSET_NAME }}.zip.sha256
-
       - name: Keep archive as a workflow artifact
-        if: ${{ inputs.dry_run }}
         uses: actions/upload-artifact@v4
         with:
           name: ${{ env.ASSET_NAME }}
@@ -377,3 +347,45 @@ jobs:
           path: |
             release/${{ env.ASSET_NAME }}.zip
             release/${{ env.ASSET_NAME }}.zip.sha256
+
+  publish:
+    needs: [prepare, build-binaries, build-musl-binaries, build-windows-binary]
+    if: ${{ !inputs.dry_run }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Collect release archives
+        uses: actions/download-artifact@v4
+        with:
+          pattern: cfmpeg-*
+          merge-multiple: true
+          path: release
+
+      - name: Publish verified release
+        env:
+          GH_REPO: ${{ github.repository }}
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+        run: |
+          set -euo pipefail
+          archives=(
+            release/cfmpeg-{darwin,linux}-{arm64,x64}.tar.gz
+            release/cfmpeg-linux-{arm64,x64}-musl.tar.gz
+            release/cfmpeg-windows-x64.zip
+          )
+          files=()
+          for file in "${archives[@]}"; do
+            if [[ ! -s "$file" || ! -s "$file.sha256" || "$(shasum -a 256 "$file")" != "$(cat "$file.sha256")" ]]; then
+              echo "::error::Missing archive or incorrect checksum for $file"
+              exit 1
+            fi
+            files+=("$file" "$file.sha256")
+          done
+
+          if gh release view "$TAG" --json isDraft --jq .isDraft | grep -qx false; then
+            echo "$TAG has already been published."
+            exit 0
+          fi
+          # With file arguments gh uploads to a draft before making it public.
+          gh release create "$TAG" --verify-tag --title "$TAG" --generate-notes "${files[@]}"

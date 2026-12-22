@@ -11,11 +11,11 @@ Transfer time counts toward the time you wait. A short clip may finish sooner on
 ## Install
 
 ```bash
-# macOS and Linux with glibc
+# macOS and Linux
 curl -fsSL https://cfmpeg.com/install | sh
 
 # From source
-cargo install cfmpeg
+cargo install cfmpeg --locked
 ```
 
 The install script downloads the release for your platform, verifies its checksum, and installs under `/usr/local`, or `~/.local` when `/usr/local` isn't writable.
@@ -23,7 +23,7 @@ Set `CFMPEG_INSTALL_DIR` to pick another prefix and `CFMPEG_VERSION` to pin a re
 
 ### Prebuilt binaries
 
-The release workflow builds the following archives and a `.sha256` checksum for each. Check [the release assets](https://github.com/cfmpeg/cfmpeg-cli/releases/latest) before choosing a target. Public v0.1.6 includes macOS and glibc Linux builds. It predates the `download` command, opt-in fallback, Windows and musl archives, and bundled notices described here.
+The [latest release](https://github.com/cfmpeg/cfmpeg-cli/releases/latest) includes these archives and a `.sha256` checksum for each.
 
 | Platform | Archive |
 | --- | --- |
@@ -294,7 +294,7 @@ The first command runs a temporary container using the worker's pinned FFmpeg bu
 
 ## Releases
 
-The release workflow targets `cfmpeg/homebrew-tap`. Verify that the tap is public and that its formula passes the installation smoke test before listing Homebrew as an install option.
+The release workflow updates `cfmpeg/homebrew-tap` and tests the formula on macOS.
 
 ## License
 

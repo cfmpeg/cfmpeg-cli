@@ -382,15 +382,10 @@ fn release_binaries_workflow_normalizes_tags_and_packages_release_assets() {
     assert!(sha.chars().all(|character| character.is_ascii_hexdigit()));
     assert_eq!(file_name.trim(), "release/cfmpeg-linux-x64.tar.gz");
 
-    let upload_step = workflow_step(build_job, "Upload to GitHub Release");
-    assert_eq!(
-        upload_step["uses"].as_str(),
-        Some("softprops/action-gh-release@v2")
-    );
-    assert_eq!(
-        upload_step["with"]["tag_name"].as_str(),
-        Some("${{ needs.prepare.outputs.tag }}")
-    );
+    let artifact = workflow_step(build_job, "Keep archive as a workflow artifact");
+    let paths = artifact["with"]["path"].as_str().unwrap();
+    assert!(paths.contains("release/${{ matrix.asset_name }}.tar.gz\n"));
+    assert!(paths.contains("release/${{ matrix.asset_name }}.tar.gz.sha256"));
 }
 
 #[test]
@@ -467,23 +462,97 @@ fn release_binaries_workflow_builds_the_tag_unless_it_is_a_dry_run() {
     ] {
         let job = workflow_job(&workflow, job_name);
 
-        let upload_step = workflow_step(job, "Upload to GitHub Release");
+        let artifact = workflow_step(job, "Keep archive as a workflow artifact");
+        assert!(artifact["if"].is_null());
         assert_eq!(
-            upload_step["if"].as_str(),
-            Some("${{ !inputs.dry_run }}"),
-            "{job_name} must not upload to the release during a dry run"
+            artifact["uses"].as_str(),
+            Some("actions/upload-artifact@v4")
         );
-        assert_eq!(
-            upload_step["with"]["tag_name"].as_str(),
-            Some("${{ needs.prepare.outputs.tag }}")
-        );
+    }
 
-        let artifact_step = workflow_step(job, "Keep archive as a workflow artifact");
-        assert_eq!(
-            artifact_step["if"].as_str(),
-            Some("${{ inputs.dry_run }}"),
-            "{job_name} should only keep workflow artifacts during a dry run"
-        );
+    let publish = workflow_job(&workflow, "publish");
+    assert_eq!(publish["if"].as_str(), Some("${{ !inputs.dry_run }}"));
+    let needs = publish["needs"].as_sequence().unwrap();
+    for name in [
+        "prepare",
+        "build-binaries",
+        "build-musl-binaries",
+        "build-windows-binary",
+    ] {
+        assert!(needs.iter().any(|value| value == name));
+    }
+    let collect = workflow_step(publish, "Collect release archives");
+    assert_eq!(collect["with"]["pattern"].as_str(), Some("cfmpeg-*"));
+    assert_eq!(collect["with"]["merge-multiple"].as_bool(), Some(true));
+    let step = workflow_step(publish, "Publish verified release");
+    assert_eq!(
+        step["env"]["TAG"].as_str(),
+        Some("${{ needs.prepare.outputs.tag }}")
+    );
+}
+
+#[test]
+fn binary_release_requires_all_archives_and_matching_checksums_before_publication() {
+    let workflow = workflow(".github/workflows/release-binaries.yml");
+    let step = workflow_step(
+        workflow_job(&workflow, "publish"),
+        "Publish verified release",
+    );
+    let workspace = tempdir().unwrap();
+    let root = workspace.path();
+    fs::create_dir(root.join("release")).unwrap();
+    write_executable(
+        &root.join("gh"),
+        r#"#!/bin/bash
+set -eu
+if [ "$2" = view ]; then
+  exit 1
+fi
+printf '%s\n' "$@" > published
+"#,
+    );
+    let publish = || {
+        run_script(
+            step["run"].as_str().unwrap(),
+            root,
+            Some(root),
+            &[("TAG", "v1.2.3")],
+        )
+    };
+    let output = root.join("published");
+    let archives = [
+        "darwin-arm64.tar.gz",
+        "darwin-x64.tar.gz",
+        "linux-arm64.tar.gz",
+        "linux-x64.tar.gz",
+        "linux-arm64-musl.tar.gz",
+        "linux-x64-musl.tar.gz",
+        "windows-x64.zip",
+    ]
+    .map(|target| format!("release/cfmpeg-{target}"));
+    for file in &archives {
+        fs::write(root.join(file), b"contents").unwrap();
+        let checksum = Command::new("shasum")
+            .args(["-a", "256", file])
+            .current_dir(root)
+            .output()
+            .unwrap();
+        assert_success(&checksum);
+        fs::write(root.join(format!("{file}.sha256")), checksum.stdout).unwrap();
+    }
+    let last = root.join(archives.last().unwrap());
+    fs::remove_file(&last).unwrap();
+    assert!(!publish().status.success());
+    assert!(!output.exists());
+    fs::write(&last, b"corrupt").unwrap();
+    assert!(!publish().status.success());
+    assert!(!output.exists());
+    fs::write(&last, b"contents").unwrap();
+    assert_success(&publish());
+    let args = fs::read_to_string(output).unwrap();
+    assert!(args.starts_with("release\ncreate\nv1.2.3\n"));
+    for file in archives {
+        assert!(args.contains(&format!("{file}\n{file}.sha256\n")));
     }
 }
 
@@ -650,11 +719,21 @@ echo "ffmpeg-binary" > ffmpeg
                 ),
             )
             .env("FFMPEG_HELPER_VERSION", "9.9")
+            .env("FFMPEG_HELPER_SHA256", &tarball_sha256)
             .env("TEST_TARBALL", &tarball)
             .env_remove("FFMPEG_HELPER_TARGET")
             .env_remove("FFMPEG_HELPER_STATIC");
         if link_statically {
             command.env("FFMPEG_HELPER_STATIC", "1");
+        } else {
+            let bad = command
+                .env("FFMPEG_HELPER_SHA256", "incorrect")
+                .output()
+                .unwrap();
+            assert!(!bad.status.success());
+            assert!(String::from_utf8_lossy(&bad.stderr).contains("SHA-256 mismatch"));
+            assert!(!prefix.join("bin/ffmpeg").exists());
+            command.env("FFMPEG_HELPER_SHA256", &tarball_sha256);
         }
         let output = command
             .output()
@@ -946,8 +1025,8 @@ exec python3 "$@"
     assert!(sha.chars().all(|character| character.is_ascii_hexdigit()));
     assert_eq!(file_name, "release/cfmpeg-windows-x64.zip\n");
 
-    let upload_step = workflow_step(windows_job, "Upload to GitHub Release");
-    let uploaded_files = upload_step["with"]["files"]
+    let upload_step = workflow_step(windows_job, "Keep archive as a workflow artifact");
+    let uploaded_files = upload_step["with"]["path"]
         .as_str()
         .expect("upload step should list files");
     assert!(uploaded_files.contains("release/${{ env.ASSET_NAME }}.zip\n"));

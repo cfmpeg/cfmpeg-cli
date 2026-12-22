@@ -10,7 +10,8 @@
 # so that release archives can carry them next to the binary.
 #
 # Environment:
-#   FFMPEG_HELPER_VERSION  ffmpeg release to build. Default: 8.0.
+#   FFMPEG_HELPER_VERSION  ffmpeg release to build. Default: 8.0.4.
+#   FFMPEG_HELPER_SHA256   Expected source digest. Set when overriding the version.
 #   FFMPEG_HELPER_TARGET   "native" (default) builds for the host.
 #                          "windows-x64" cross-compiles with the
 #                          x86_64-w64-mingw32 toolchain and links statically.
@@ -25,7 +26,8 @@ if [ "$#" -ne 1 ]; then
 fi
 
 PREFIX="$1"
-VERSION="${FFMPEG_HELPER_VERSION:-8.0}"
+VERSION="${FFMPEG_HELPER_VERSION:-8.0.4}"
+EXPECTED_SHA256="${FFMPEG_HELPER_SHA256:-4ac09a40b68b0d5328c195b264ed92021d821bfc26dfba80c3be25c47aec2e3a}"
 TARGET="${FFMPEG_HELPER_TARGET:-native}"
 STATIC="${FFMPEG_HELPER_STATIC:-0}"
 EXE_SUFFIX=""
@@ -75,6 +77,10 @@ mkdir -p "$PREFIX/bin"
 
 curl -fsSL "$ARCHIVE_URL" -o "$BUILD_ROOT/ffmpeg.tar.xz"
 ARCHIVE_SHA256="$(sha256_of "$BUILD_ROOT/ffmpeg.tar.xz")"
+if [ "$ARCHIVE_SHA256" != "$EXPECTED_SHA256" ]; then
+  echo "SHA-256 mismatch for $ARCHIVE_URL" >&2
+  exit 1
+fi
 tar -xf "$BUILD_ROOT/ffmpeg.tar.xz" -C "$BUILD_ROOT"
 
 SOURCE_DIR="$BUILD_ROOT/ffmpeg-${VERSION}"
