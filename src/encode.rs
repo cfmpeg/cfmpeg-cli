@@ -3,7 +3,7 @@
 use crate::api::{
     ApiClient, CompleteIngestRequest, CompletedMultipartUpload, CreateJobRequest,
     CreateJobResponse, IngestMode, InputSource, JobExecution, JobInput, JobOutputResponse,
-    OutputDeliveryMode, OutputDeliveryRequest, StartJobRequest, UploadMethod,
+    JobStatus, OutputDeliveryMode, OutputDeliveryRequest, StartJobRequest, UploadMethod,
 };
 use crate::config::Config;
 use crate::error::{CfmpegError, Result};
@@ -252,9 +252,19 @@ async fn run_remote_job(
         ));
     }
 
-    let wait_for_job = || async move {
-        let finished =
-            job::wait_for_completion(api, http_client, &job.job_id, wait_timeout_seconds).await;
+    let wait_for_job = |initial: Option<JobStatus>| async move {
+        // A repeated start or ingest completion may already report the end of
+        // the job. A later failed poll must not undo that confirmation.
+        let terminal = initial.and_then(|status| {
+            job::terminal_result(&status.status, status.error)
+                .map(|result| result.map(|()| status.output))
+        });
+        let finished = match terminal {
+            Some(result) => result,
+            None => {
+                job::wait_for_completion(api, http_client, &job.job_id, wait_timeout_seconds).await
+            }
+        };
         if finished.is_ok() {
             job_completed.set(true);
         }
@@ -311,7 +321,7 @@ async fn run_remote_job(
                 .await
                 .map_err(|_| CfmpegError::JobTimeout(wait_timeout_seconds))?
             };
-            let (listing, ()) = tokio::try_join!(wait_for_job(), upload)?;
+            let (listing, ()) = tokio::try_join!(wait_for_job(None), upload)?;
             listing
         }
         IngestMode::SegmentedUpload => {
@@ -348,13 +358,14 @@ async fn run_remote_job(
                     ),
                 )?;
                 eprintln!();
-                api.complete_segmented_ingest(
-                    &job.job_id,
-                    &CompleteIngestRequest { segment_count },
-                )
-                .await?;
+                let status = api
+                    .complete_segmented_ingest(
+                        &job.job_id,
+                        &CompleteIngestRequest { segment_count },
+                    )
+                    .await?;
 
-                wait_for_job().await
+                wait_for_job(Some(status)).await
             };
 
             if use_progressive_batches {
@@ -427,18 +438,18 @@ async fn run_remote_job(
                 eprintln!();
             }
 
-            match api
+            let status = match api
                 .start_job(&job.job_id, &StartJobRequest { multipart_uploads })
                 .await
             {
-                Ok(_) => {}
+                Ok(status) => status,
                 Err(error) if should_fallback_to_local(&error) => {
                     return Ok(JobOutcome::StartRefused(error));
                 }
                 Err(error) => return Err(error),
-            }
+            };
 
-            wait_for_job().await?
+            wait_for_job(Some(status)).await?
         }
     };
 

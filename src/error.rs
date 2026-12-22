@@ -23,6 +23,9 @@ pub enum CfmpegError {
     InputNotFound(String),
     #[error("interrupted")]
     Interrupted(Interrupt),
+    /// A truncated reply or a non-JSON gateway page can mask a successful request.
+    #[error("protocol error: invalid API response: {0}")]
+    InvalidJson(#[source] serde_json::Error),
     #[error("i/o error: {0}")]
     Io(#[from] std::io::Error),
     /// The job reached a failed or cancelled state on the server.
@@ -80,6 +83,7 @@ impl CfmpegError {
             | Self::Download { .. }
             | Self::Http(_)
             | Self::InputNotFound(_)
+            | Self::InvalidJson(_)
             | Self::Io(_)
             | Self::JobFailed(_)
             | Self::JobNotDownloadable { .. }

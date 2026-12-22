@@ -404,17 +404,19 @@ pub struct ProgressEvent {
 }
 
 const NO_BODY: Option<&()> = None;
+const API_TIMEOUT: Duration = Duration::from_secs(30);
+const STATUS_CHECK_TIMEOUT: Duration = Duration::from_secs(5);
 
 pub(crate) fn is_transient_api_error(error: &CfmpegError) -> bool {
     match error {
-        CfmpegError::Http(_) | CfmpegError::ApiUnreachable(_) => true,
+        CfmpegError::Http(_) | CfmpegError::ApiUnreachable(_) | CfmpegError::InvalidJson(_) => true,
         CfmpegError::Api { status, .. } => matches!(status, 408 | 429 | 500..=599),
         _ => false,
     }
 }
 
-// Only replay operations whose effects are safe to repeat. In particular,
-// creating, starting and finalizing jobs must never pass through this path.
+// Only replay operations whose effects are safe to repeat. Creating a job
+// has no idempotency key and must stay single-shot.
 async fn retry_idempotent<T>(request: impl AsyncFn() -> Result<T>) -> Result<T> {
     for delay_ms in [250, 500] {
         match request().await {
@@ -434,7 +436,7 @@ impl ApiClient {
         let client = Client::builder()
             .tcp_nodelay(true)
             .user_agent(format!("cfmpeg/{}", env!("CARGO_PKG_VERSION")))
-            .timeout(Duration::from_secs(30))
+            .timeout(API_TIMEOUT)
             .build()?;
 
         Ok(Self {
@@ -465,8 +467,10 @@ impl ApiClient {
     }
 
     pub async fn start_job(&self, job_id: &str, request: &StartJobRequest) -> Result<JobStatus> {
-        self.post(&format!("/jobs/{job_id}/start"), Some(request))
-            .await
+        self.post_job_action(job_id, "start", Some(request), |state| {
+            !matches!(state, JobState::Pending | JobState::Uploading)
+        })
+        .await
     }
 
     pub async fn prepare_job(&self, job_id: &str) -> Result<JobStatus> {
@@ -474,10 +478,12 @@ impl ApiClient {
     }
 
     pub async fn cancel_job(&self, job_id: &str) -> Result<JobStatus> {
-        let status: JobStatus = self
-            .post(&format!("/jobs/{job_id}/cancel"), NO_BODY)
+        let status = self
+            .post_job_action(job_id, "cancel", NO_BODY, |state| {
+                *state == JobState::Cancelled
+            })
             .await?;
-        if status.job_id != job_id || status.status != JobState::Cancelled {
+        if status.status != JobState::Cancelled {
             return Err(CfmpegError::Protocol(format!(
                 "server did not confirm cancellation of job {job_id}"
             )));
@@ -512,8 +518,15 @@ impl ApiClient {
         job_id: &str,
         request: &CompleteIngestRequest,
     ) -> Result<JobStatus> {
-        self.post(&format!("/jobs/{job_id}/ingest/complete"), Some(request))
-            .await
+        // A prewarmed worker may be processing segments before it knows the
+        // final segment count. Only a terminal poll settles an ambiguous reply.
+        self.post_job_action(job_id, "ingest/complete", Some(request), |state| {
+            matches!(
+                state,
+                JobState::Completed | JobState::Failed | JobState::Cancelled
+            )
+        })
+        .await
     }
 
     pub async fn report_segmented_ingest_progress(
@@ -539,6 +552,41 @@ impl ApiClient {
             )));
         }
         Ok(status)
+    }
+
+    /// The server deduplicates these transitions by job ID. If every reply
+    /// is lost, check the job once before cancelling it or falling back.
+    async fn post_job_action<B: Serialize>(
+        &self,
+        job_id: &str,
+        action: &str,
+        body: Option<&B>,
+        confirmed_by_poll: impl Fn(&JobState) -> bool,
+    ) -> Result<JobStatus> {
+        let path = format!("/jobs/{job_id}/{action}");
+        // Share one request budget across attempts so a stalled cancellation
+        // cannot take three times as long. Reserve a separate, short status check.
+        let attempts = retry_idempotent(async || self.post::<JobStatus, _>(&path, body).await);
+        let response = tokio::time::timeout(API_TIMEOUT, attempts)
+            .await
+            .unwrap_or_else(|_| {
+                Err(CfmpegError::Http(format!(
+                    "{action} timed out for {job_id}"
+                )))
+            });
+        match response {
+            Ok(status) if status.job_id != job_id => Err(CfmpegError::Protocol(format!(
+                "unexpected job id in {action} response for {job_id}"
+            ))),
+            Err(error) if is_transient_api_error(&error) => {
+                let check = self.get_job_status_with_output(job_id);
+                match tokio::time::timeout(STATUS_CHECK_TIMEOUT, check).await {
+                    Ok(Ok(status)) if confirmed_by_poll(&status.status) => Ok(status),
+                    _ => Err(error),
+                }
+            }
+            result => result,
+        }
     }
 
     /// Authenticates the progress stream on the caller's long-running HTTP client.
@@ -612,11 +660,16 @@ impl ApiClient {
 
 async fn handle_response<T: DeserializeOwned>(response: Response) -> Result<T> {
     if response.status().is_success() {
-        // A failed body transfer may be transient. A complete response that
-        // violates the contract should neither trigger retries nor local fallback.
+        // A proxy may truncate the body or return HTML with status 200. Valid
+        // JSON with the wrong schema is still a permanent protocol error.
         let bytes = response.bytes().await?;
-        return serde_json::from_slice(&bytes)
-            .map_err(|error| CfmpegError::Protocol(format!("invalid API response: {error}")));
+        return serde_json::from_slice(&bytes).map_err(|error| {
+            if error.is_eof() || error.is_syntax() {
+                CfmpegError::InvalidJson(error)
+            } else {
+                CfmpegError::Protocol(format!("invalid API response: {error}"))
+            }
+        });
     }
 
     Err(error_from_response(response).await)
@@ -646,24 +699,32 @@ fn default_currency() -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        parse_error_response, ApiClient, CompletedMultipartPart, CreateJobResponse, IngestMode,
-        JobOutputResponse, JobState, JobStatus, OutputDeliveryMode, ProgressEvent, StartJobRequest,
-        StreamStrategy, UploadMethod, UploadTarget, UsageResponse,
+        parse_error_response, ApiClient, CompleteIngestRequest, CompletedMultipartPart,
+        CompletedMultipartUpload, CreateJobResponse, IngestMode, JobOutputResponse, JobState,
+        JobStatus, OutputDeliveryMode, ProgressEvent, StartJobRequest, StreamStrategy,
+        UploadMethod, UploadTarget, UsageResponse,
     };
 
     use crate::error::CfmpegError;
+    use crate::transfer::mock_storage;
     use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
     use tokio::net::TcpListener;
     use tokio::time::{timeout, Duration};
 
+    fn test_api(base_url: String) -> ApiClient {
+        ApiClient {
+            client: reqwest::Client::builder().no_proxy().build().unwrap(),
+            base_url,
+            api_key: "cfm_testing".into(),
+        }
+    }
+
     async fn local_api() -> (ApiClient, TcpListener) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let api = ApiClient {
-            client: reqwest::Client::builder().no_proxy().build().unwrap(),
-            base_url: format!("http://{}", listener.local_addr().unwrap()),
-            api_key: "cfm_testing".into(),
-        };
-        (api, listener)
+        (
+            test_api(format!("http://{}", listener.local_addr().unwrap())),
+            listener,
+        )
     }
 
     async fn reply(listener: &TcpListener, status: u16, body: &str) {
@@ -735,6 +796,108 @@ mod tests {
             ),
         );
         assert!(matches!(cancel, Err(CfmpegError::Protocol(_))));
+    }
+
+    #[tokio::test]
+    async fn retries_an_unreadable_start_response_with_the_same_multipart_manifest() {
+        let (url, server) = mock_storage(vec![
+            "200 OK\r\n\r\n{\"job_id\":\"job_1\",\"status\":\"proce",
+            "200 OK\r\nContent-Type: text/html\r\n\r\n<html>gateway</html>",
+            "200 OK\r\n\r\n{\"job_id\":\"job_1\",\"status\":\"processing\"}",
+        ])
+        .await;
+        let request = StartJobRequest {
+            multipart_uploads: vec![CompletedMultipartUpload {
+                file_id: 77,
+                parts: vec![CompletedMultipartPart {
+                    part_number: 1,
+                    etag: "part-1".into(),
+                }],
+            }],
+        };
+        let status = test_api(url).start_job("job_1", &request).await.unwrap();
+        assert_eq!(status.status, JobState::Processing);
+        let expected = serde_json::to_vec(&request).unwrap();
+        for (headers, body) in server.await.unwrap() {
+            assert!(headers.starts_with("POST /jobs/job_1/start "));
+            assert_eq!(body, expected);
+        }
+    }
+
+    #[tokio::test]
+    async fn retries_ingest_completion_with_the_same_count_but_stops_on_conflict() {
+        let (url, server) = mock_storage(vec![
+            "503 Unavailable\r\n\r\n",
+            "200 OK\r\n\r\n{\"job_id\":\"job_1\",\"status\":\"queued\"}",
+            "409 Conflict\r\n\r\n{\"error\":\"conflict\"}",
+        ])
+        .await;
+        let api = test_api(url);
+        let request = CompleteIngestRequest { segment_count: 17 };
+        let status = api
+            .complete_segmented_ingest("job_1", &request)
+            .await
+            .unwrap();
+        assert_eq!(status.status, JobState::Queued);
+        assert!(matches!(
+            api.complete_segmented_ingest("job_1", &request).await,
+            Err(CfmpegError::Api { status: 409, .. })
+        ));
+        for (headers, body) in server.await.unwrap() {
+            assert!(headers.starts_with("POST /jobs/job_1/ingest/complete "));
+            assert_eq!(body, br#"{"segment_count":17}"#);
+        }
+    }
+
+    #[tokio::test]
+    async fn processing_alone_does_not_confirm_the_segment_count() {
+        let (url, server) = mock_storage(vec![
+            "503 Unavailable\r\n\r\n",
+            "503 Unavailable\r\n\r\n",
+            "503 Unavailable\r\n\r\n",
+            "200 OK\r\n\r\n{\"job_id\":\"job_1\",\"status\":\"processing\"}",
+        ])
+        .await;
+        let result = test_api(url)
+            .complete_segmented_ingest("job_1", &CompleteIngestRequest { segment_count: 17 })
+            .await;
+        assert!(matches!(result, Err(CfmpegError::Api { status: 503, .. })));
+        assert!(server.await.unwrap()[3]
+            .0
+            .starts_with("GET /jobs/job_1?include_output=1 "));
+    }
+
+    #[tokio::test]
+    async fn successful_actions_must_confirm_the_right_job() {
+        let (url, server) = mock_storage(vec![
+            "200 OK\r\n\r\n{\"job_id\":\"job_2\",\"status\":\"completed\"}",
+            "200 OK\r\n\r\n{\"job_id\":\"job_2\",\"status\":\"completed\"}",
+            "200 OK\r\n\r\n{\"job_id\":\"job_2\",\"status\":\"cancelled\"}",
+        ])
+        .await;
+        let api = test_api(url);
+        let request = StartJobRequest {
+            multipart_uploads: vec![],
+        };
+        assert!(matches!(
+            api.start_job("job_1", &request).await,
+            Err(CfmpegError::Protocol(_))
+        ));
+        assert!(matches!(
+            api.complete_segmented_ingest("job_1", &CompleteIngestRequest { segment_count: 1 })
+                .await,
+            Err(CfmpegError::Protocol(_))
+        ));
+        assert!(matches!(
+            api.cancel_job("job_1").await,
+            Err(CfmpegError::Protocol(_))
+        ));
+        let requests = server.await.unwrap();
+        assert!(requests[0].0.starts_with("POST /jobs/job_1/start "));
+        assert!(requests[1]
+            .0
+            .starts_with("POST /jobs/job_1/ingest/complete "));
+        assert!(requests[2].0.starts_with("POST /jobs/job_1/cancel "));
     }
 
     #[tokio::test]

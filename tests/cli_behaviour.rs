@@ -38,6 +38,8 @@ struct Scenario {
     /// Status of `POST /stream`, the direct stream upload.
     stream: u16,
     expected_mp4: Option<&'static [u8]>,
+    /// Drop the first response after reading the whole request.
+    lose_reply_to: Option<&'static str>,
     /// Status and body of `POST /v1/jobs/job_1/start`.
     start: (u16, &'static str),
     /// Whether the retention period of the outputs has passed.
@@ -83,6 +85,7 @@ impl Default for Scenario {
             final_batch_count: None,
             stream: 200,
             expected_mp4: None,
+            lose_reply_to: None,
             start: (200, r#"{"job_id":"job_1","status":"queued"}"#),
             outputs_expired: false,
         }
@@ -191,7 +194,14 @@ fn serve(stream: TcpStream, scenario: &Scenario, origin: &str, requests: &Mutex<
         parts.next().unwrap_or_default(),
         parts.next().unwrap_or_default()
     );
-    requests.lock().expect("request log").push(request.clone());
+    {
+        let mut log = requests.lock().expect("request log");
+        let lose_reply = scenario.lose_reply_to == Some(&request) && !log.contains(&request);
+        log.push(request.clone());
+        if lose_reply {
+            return;
+        }
+    }
 
     let json = |status: u16, body: &str| {
         format!(
@@ -249,6 +259,9 @@ fn serve(stream: TcpStream, scenario: &Scenario, origin: &str, requests: &Mutex<
         ("PUT /segments/0", _) => json(200, "{}"),
         ("POST /stream", _) => json(scenario.stream, r#"{"error":"stream refused"}"#),
         ("POST /v1/jobs/job_1/start", _) => json(scenario.start.0, scenario.start.1),
+        ("POST /v1/jobs/job_1/ingest/complete", _) => {
+            json(200, r#"{"job_id":"job_1","status":"processing"}"#)
+        }
         // prepare and the ingest progress calls all answer with the job.
         (request, _) if request.starts_with("POST /v1/jobs/job_1/") => json(200, &job_status),
         ("GET /v1/jobs/job_1/output", _) if scenario.outputs_expired => {
@@ -872,9 +885,105 @@ fn failed_direct_stream_upload_ends_the_run_without_waiting_for_the_job() {
 }
 
 #[test]
+fn lost_start_reply_recovers_a_finished_job_without_polling_or_cancelling() {
+    let api = MockApi::start(Scenario {
+        lose_reply_to: Some("POST /v1/jobs/job_1/start"),
+        start: (200, r#"{"job_id":"job_1","status":"completed"}"#),
+        ..Scenario::default()
+    });
+    let (config, outputs) = workspace();
+    let target = outputs.path().join("out.mp4");
+    let output = cfmpeg(&api.api_base(), config.path())
+        .args(["--allow-fallback", "-i", INPUT_URL])
+        .arg(&target)
+        .output()
+        .unwrap();
+
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert_eq!(fs::read(target).unwrap(), ENCODED);
+    assert_eq!(
+        api.requests(),
+        [
+            "POST /v1/jobs",
+            "POST /v1/jobs/job_1/start",
+            "POST /v1/jobs/job_1/start",
+            "GET /v1/jobs/job_1/output",
+            "GET /files/output_0.mp4",
+        ]
+    );
+}
+
+#[test]
+fn lost_create_reply_never_creates_a_second_job() {
+    let api = MockApi::start(Scenario {
+        lose_reply_to: Some("POST /v1/jobs"),
+        ..Scenario::default()
+    });
+    let (config, outputs) = workspace();
+    let output = cfmpeg(&api.api_base(), config.path())
+        .args(["-i", INPUT_URL])
+        .arg(outputs.path().join("out.mp4"))
+        .output()
+        .unwrap();
+
+    assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
+    assert_eq!(api.requests(), ["POST /v1/jobs"]);
+}
+
+#[test]
+fn lost_cancel_reply_retries_only_the_same_job() {
+    let api = MockApi::start(Scenario {
+        lose_reply_to: Some("POST /v1/jobs/job_1/cancel"),
+        ..Scenario::default()
+    });
+    let (config, _) = workspace();
+    let output = cfmpeg(&api.api_base(), config.path())
+        .args(["cancel", "job_1"])
+        .output()
+        .unwrap();
+
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert_eq!(
+        api.requests(),
+        ["POST /v1/jobs/job_1/cancel", "POST /v1/jobs/job_1/cancel"]
+    );
+}
+
+#[test]
+fn repeated_start_outage_checks_the_job_before_local_fallback() {
+    let api = MockApi::start(Scenario {
+        start: (503, "unavailable"),
+        ..Scenario::default()
+    });
+    let (config, outputs) = workspace();
+    let target = outputs.path().join("out.mp4");
+    let output = cfmpeg(&api.api_base(), config.path())
+        .args(["--allow-fallback", "-i", INPUT_URL])
+        .arg(&target)
+        .output()
+        .unwrap();
+
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert_eq!(fs::read(target).unwrap(), ENCODED);
+    assert_eq!(
+        api.requests(),
+        [
+            "POST /v1/jobs",
+            "POST /v1/jobs/job_1/start",
+            "POST /v1/jobs/job_1/start",
+            "POST /v1/jobs/job_1/start",
+            "GET /v1/jobs/job_1?include_output=1",
+            "GET /v1/jobs/job_1/output",
+            "GET /files/output_0.mp4",
+        ]
+    );
+}
+
+#[test]
 fn failed_start_cancels_the_created_job() {
     let api = MockApi::start(Scenario {
         start: (500, r#"{"error":"start is broken"}"#),
+        status: "pending",
         ..Scenario::default()
     });
     let (config, outputs) = workspace();
@@ -892,9 +1001,17 @@ fn failed_start_cancels_the_created_job() {
         "{stderr}"
     );
     assert!(stderr.contains("cancelled remote job job_1"), "{stderr}");
-    assert!(api
-        .requests()
-        .contains(&"POST /v1/jobs/job_1/cancel".to_string()));
+    assert_eq!(
+        api.requests(),
+        [
+            "POST /v1/jobs",
+            "POST /v1/jobs/job_1/start",
+            "POST /v1/jobs/job_1/start",
+            "POST /v1/jobs/job_1/start",
+            "GET /v1/jobs/job_1?include_output=1",
+            "POST /v1/jobs/job_1/cancel",
+        ]
+    );
 }
 
 #[test]
@@ -918,9 +1035,14 @@ fn refused_start_cancels_the_created_job_and_names_the_fallback_flags() {
     assert_eq!(output.status.code(), Some(1), "{stderr}");
     assert!(stderr.contains("remote balance is too low"), "{stderr}");
     assert!(stderr.contains("--allow-fallback"), "{stderr}");
-    assert!(api
-        .requests()
-        .contains(&"POST /v1/jobs/job_1/cancel".to_string()));
+    assert_eq!(
+        api.requests(),
+        [
+            "POST /v1/jobs",
+            "POST /v1/jobs/job_1/start",
+            "POST /v1/jobs/job_1/cancel"
+        ]
+    );
 }
 
 #[test]
@@ -1311,6 +1433,7 @@ mod unix {
     fn segmented_job_joins_progressive_batches_into_the_output() {
         let api = MockApi::start(Scenario {
             create: (200, SEGMENTED_JOB),
+            lose_reply_to: Some("POST /v1/jobs/job_1/ingest/complete"),
             delivery: Delivery::Batches {
                 complete: true,
                 reconcile_final: true,
@@ -1337,10 +1460,10 @@ mod unix {
             .expect("run cfmpeg");
 
         assert!(output.status.success(), "{}", stderr(&output));
-        for request in ["PUT /segments/0", "POST /v1/jobs/job_1/ingest/complete"] {
-            assert!(api.requests().contains(&request.to_string()), "{request}");
-        }
         let requests = api.requests();
+        let count = |path: &str| requests.iter().filter(|r| *r == path).count();
+        assert_eq!(count("PUT /segments/0"), 1);
+        assert_eq!(count("POST /v1/jobs/job_1/ingest/complete"), 2);
         let position = |path: &str| requests.iter().position(|r| r == path).unwrap();
         assert!(
             position("GET /files/output_0.mp4") < position("POST /v1/jobs/job_1/ingest/complete")

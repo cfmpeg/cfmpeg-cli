@@ -227,6 +227,8 @@ Each output is downloaded to a temporary file in the destination directory (`.cf
 
 ## Interrupting a Job
 
+If the connection drops while starting a job, confirming the final segment count, or cancelling, cfmpeg makes up to three attempts on the same job within 30 seconds. If the result is still unclear, it checks the job status once more, allowing up to five seconds. It never retries job creation.
+
 Ctrl-C (SIGINT) and SIGTERM ask the server to cancel the remote job before cfmpeg exits. cfmpeg prints one line saying that the job was cancelled, or how to cancel it with `cfmpeg cancel <job_id>` when the request failed, and exits with status 130 (SIGINT) or 143 (SIGTERM).
 
 The CLI requests cancellation the same way whenever cfmpeg gives up on a job that has not finished: when the job timeout (`--cf-timeout`, one hour by default) has passed, when an upload fails, or when the job's status cannot be read any more.
