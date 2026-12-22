@@ -11,12 +11,17 @@ Transfer time counts toward the time you wait. A short clip may finish sooner on
 ## Install
 
 ```bash
-# macOS and Linux
+# macOS and Linux, including Alpine
 curl -fsSL https://cfmpeg.com/install | sh
+
+# Or use Homebrew
+brew install cfmpeg/tap/cfmpeg
 
 # From source
 cargo install cfmpeg --locked
 ```
+
+On Windows x64, [download the ZIP](https://github.com/cfmpeg/cfmpeg-cli/releases/latest/download/cfmpeg-windows-x64.zip), extract it, and add its `bin` directory to your `PATH`. Keep `libexec` next to `bin`.
 
 The install script downloads the release for your platform, verifies its checksum, and installs under `/usr/local`, or `~/.local` when `/usr/local` isn't writable.
 Set `CFMPEG_INSTALL_DIR` to pick another prefix and `CFMPEG_VERSION` to pin a release.
@@ -40,8 +45,6 @@ Keep the two directories side by side, because cfmpeg looks for its helper in `l
 A `licenses` directory carries the licences of everything in the archive, including the FFmpeg build's source and configure flags.
 
 The musl archives are statically linked for Alpine and other images without glibc. The install script detects musl automatically when the selected release provides a musl archive.
-
-On Windows, extract `cfmpeg-windows-x64.zip` and add its `bin` folder to your `PATH`.
 
 Prebuilt releases bundle a helper `ffmpeg` binary, used for optional segmented uploads, joining progressive output batches, and local runs when no other ffmpeg is installed.
 If you install from source instead, keep `ffmpeg` available on `PATH` or point cfmpeg at an explicit helper with `CFMPEG_FFMPEG_BINARY`.
@@ -294,7 +297,7 @@ The first command runs a temporary container using the worker's pinned FFmpeg bu
 
 ## Releases
 
-The release workflow updates `cfmpeg/homebrew-tap` and tests the formula on macOS.
+The [release workflow](https://github.com/cfmpeg/cfmpeg-cli/actions/workflows/release.yml) publishes the crate and builds the archives from the same tag. It checks all seven archives and their checksums before publishing the GitHub release, then updates [`cfmpeg/homebrew-tap`](https://github.com/cfmpeg/homebrew-tap) and tests the formula on macOS.
 
 ## License
 

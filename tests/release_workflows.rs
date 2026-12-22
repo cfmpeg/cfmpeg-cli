@@ -1498,13 +1498,21 @@ exit 1
 }
 
 #[test]
-fn readme_offers_the_public_installer_without_requiring_the_unpublished_tap() {
+fn readme_offers_the_public_installer_and_the_same_tap_as_the_smoke_test() {
     let readme = repo_file("README.md");
+    let workflow = workflow(".github/workflows/release.yml");
+    let tap = workflow_job(&workflow, "smoke-test-homebrew")["env"]["HOMEBREW_TAP"]
+        .as_str()
+        .unwrap();
 
     assert!(readme.contains("cfmpeg/homebrew-tap"));
-    assert!(!readme.contains("brew install cfmpeg/tap/cfmpeg"));
+    assert!(readme.contains(&format!("\nbrew install {tap}/cfmpeg\n")));
     assert!(!readme.contains("brew tap "));
     assert!(readme.contains("\ncurl -fsSL https://cfmpeg.com/install | sh\n"));
+    assert!(readme.contains("\ncargo install cfmpeg --locked\n"));
+    assert!(readme.contains(
+        "https://github.com/cfmpeg/cfmpeg-cli/releases/latest/download/cfmpeg-windows-x64.zip"
+    ));
 }
 
 #[test]
