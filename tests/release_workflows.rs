@@ -3,13 +3,13 @@
 #![cfg(unix)]
 
 use flate2::read::GzDecoder;
-use serde_yaml::Value;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use tar::Archive;
 use tempfile::tempdir;
+use yaml_serde::Value;
 
 fn repo_path(path: &str) -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(path)
@@ -23,7 +23,7 @@ fn repo_file(path: &str) -> String {
 }
 
 fn workflow(path: &str) -> Value {
-    serde_yaml::from_str(&repo_file(path))
+    yaml_serde::from_str(&repo_file(path))
         .unwrap_or_else(|error| panic!("failed to parse workflow {path}: {error}"))
 }
 
@@ -365,7 +365,7 @@ fn release_binaries_workflow_normalizes_tags_and_packages_release_assets() {
             "crate notices should list {linked}"
         );
     }
-    for not_linked in ["serde_yaml", "flate2", "syn", "serde_derive"] {
+    for not_linked in ["yaml_serde", "libyaml-rs", "flate2", "syn", "serde_derive"] {
         assert!(
             !crates.contains(&format!("\n{not_linked} ")),
             "crate notices should not list {not_linked}"

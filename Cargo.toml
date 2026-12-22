@@ -30,8 +30,8 @@ tempfile = "3"
 
 [dev-dependencies]
 flate2 = "1"
-serde_yaml = "0.9"
 tar = "0.4"
+yaml_serde = "0.10"
 
 [profile.release]
 opt-level = 3
