@@ -1,10 +1,15 @@
 //! Options and filters that depend on files beside the ffmpeg command.
 //!
-//! A remote worker receives the inputs named with `-i` and returns the output
-//! files, nothing else. An option that reads another local file, or that
-//! writes a side file, cannot work there and is refused before a job exists.
+//! Only media inputs and declared subtitle files reach the worker.
 
 use crate::error::{CfmpegError, Result};
+use std::path::PathBuf;
+
+#[derive(Debug)]
+pub struct SubtitleFile {
+    pub path: PathBuf,
+    pub size: u64,
+}
 
 /// A filter option that names a local file.
 struct FilterFile {
@@ -134,8 +139,23 @@ pub fn ensure_option_works_remotely(arg: &str, name: &str, value: Option<&str>) 
 /// Only options that always hold a path count; a filter name inside a quoted
 /// string or a label is not a filter.
 pub fn ensure_graph_works_remotely(arg: &str, graph: &str) -> Result<()> {
-    for filter in split_unquoted(graph, &[',', ';']) {
-        let mut filter = filter.trim();
+    rewrite_graph(arg, graph, None).map(drop)
+}
+
+/// Rewrite only the remote copy, keeping labels and unrelated filters verbatim.
+/// No files may be collected in audio filters or lavfi inputs.
+pub fn rewrite_graph(
+    arg: &str,
+    graph: &str,
+    mut files: Option<&mut Vec<SubtitleFile>>,
+) -> Result<String> {
+    let mut rewritten = String::new();
+    let mut copied = 0;
+    let mut offset = 0;
+    for part in split_unquoted(graph, &[',', ';']) {
+        let start = offset;
+        offset += part.len() + 1;
+        let mut filter = part.trim();
         // Input labels: `[0:v][logo]overlay`.
         while let Some((_, rest)) = filter
             .strip_prefix('[')
@@ -143,6 +163,7 @@ pub fn ensure_graph_works_remotely(arg: &str, graph: &str) -> Result<()> {
         {
             filter = rest.trim_start();
         }
+        let filter_start = start + part.trim_end().len() - filter.len();
         // Output labels follow the arguments: `scale=2:2[out]`.
         let filter = split_unquoted(filter, &['['])
             .first()
@@ -152,9 +173,23 @@ pub fn ensure_graph_works_remotely(arg: &str, graph: &str) -> Result<()> {
         // `drawtext@title` is the filter `drawtext` with an instance name.
         let name = name.split_once('@').map_or(name, |(name, _)| name).trim();
 
+        if arguments.replace(['\'', '\\'], "").contains("://") {
+            return Err(CfmpegError::UnsupportedOption {
+                option: arg.to_string(),
+                reason: format!("the worker cannot fetch a URL embedded in the `{name}` filter; declare it as a separate `-i` input"),
+            });
+        }
         let Some(known) = FILTER_FILES.iter().find(|known| known.filter == name) else {
             continue;
         };
+
+        if let (Some(files), "subtitles" | "ass") = (files.as_deref_mut(), name) {
+            let end = filter_start + filter.len();
+            rewritten.push_str(&graph[copied..end - arguments.len()]);
+            rewritten.push_str(&rewrite_subtitle(arg, arguments, files)?);
+            copied = end;
+            continue;
+        }
 
         for (index, argument) in split_unquoted(arguments, &[':']).into_iter().enumerate() {
             let named = split_unquoted(argument, &['=']);
@@ -170,12 +205,6 @@ pub fn ensure_graph_works_remotely(arg: &str, graph: &str) -> Result<()> {
                 continue;
             };
 
-            if path.contains("://") {
-                return Err(CfmpegError::UnsupportedOption {
-                    option: arg.to_string(),
-                    reason: format!("the worker cannot fetch a URL embedded in the `{name}` filter; declare it as a separate `-i` input"),
-                });
-            }
             if !path.is_empty() {
                 return Err(CfmpegError::UnsupportedOption {
                     option: arg.to_string(),
@@ -187,7 +216,107 @@ pub fn ensure_graph_works_remotely(arg: &str, graph: &str) -> Result<()> {
         }
     }
 
-    Ok(())
+    rewritten.push_str(&graph[copied..]);
+    Ok(rewritten)
+}
+
+// FFmpeg first unquotes the graph, then splits and unquotes filter options.
+fn unquote(text: &str) -> String {
+    let mut result = String::new();
+    let mut chars = text.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '\'' => result.extend(chars.by_ref().take_while(|&c| c != '\'')),
+            '\\' => result.push(chars.next().unwrap_or('\\')),
+            _ => result.push(c),
+        }
+    }
+    result
+}
+
+fn rewrite_subtitle(arg: &str, arguments: &str, files: &mut Vec<SubtitleFile>) -> Result<String> {
+    let error = |reason: String| CfmpegError::UnsupportedOption {
+        option: arg.into(),
+        reason,
+    };
+    let mut raw = split_unquoted(arguments, &[':']);
+    let mut decoded = unquote(arguments);
+    // Accept a single escaped colon as well as FFmpeg's double escaping.
+    if raw.len() < split_unquoted(&decoded, &[':']).len() {
+        decoded = arguments.to_owned();
+    }
+    let options = split_unquoted(&decoded, &[':']);
+    let mut filename = None;
+    for (index, option) in options.iter().enumerate() {
+        let value = match option.split_once('=') {
+            Some((key, value)) if matches!(key.trim(), "filename" | "f") => value,
+            Some((key, _)) if key.trim() == "fontsdir" => {
+                return Err(error("fontsdir is unavailable on the worker".into()))
+            }
+            Some(_) => continue,
+            None if index == 0 => option,
+            None if index == 1
+                && !options[0].contains('=')
+                && option
+                    .split_once('x')
+                    .is_some_and(|(w, h)| w.parse::<u32>().is_ok() && h.parse::<u32>().is_ok()) =>
+            {
+                continue
+            }
+            None => return Err(error(
+                "use named subtitle options after the file; fontsdir is unavailable on the worker"
+                    .into(),
+            )),
+        };
+        if filename.replace((index, unquote(value.trim()))).is_some() {
+            return Err(error(
+                "each subtitle filter requires exactly one filename".into(),
+            ));
+        }
+    }
+    let (position, filename) = filename.ok_or_else(|| error("missing subtitle filename".into()))?;
+    let path = PathBuf::from(&filename);
+    let extension = path
+        .extension()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if !matches!(extension.as_str(), "srt" | "ass" | "ssa" | "vtt") {
+        return Err(error(
+            "subtitle files must be .srt, .ass, .ssa or .vtt".into(),
+        ));
+    }
+    let index = if let Some(index) = files.iter().position(|item| item.path == path) {
+        index
+    } else {
+        if files.len() >= 10 {
+            return Err(error("at most 10 subtitle files can be uploaded".into()));
+        }
+        let metadata = path
+            .metadata()
+            .map_err(|e| error(format!("cannot read subtitle file `{filename}`: {e}")))?;
+        if !metadata.is_file() || !(1..=10 * 1024 * 1024).contains(&metadata.len()) {
+            return Err(error(format!(
+                "subtitle file `{filename}` must be a nonempty regular file of at most 10 MiB"
+            )));
+        }
+        std::fs::File::open(&path)
+            .map_err(|e| error(format!("cannot read subtitle file `{filename}`: {e}")))?;
+        files.push(SubtitleFile {
+            path,
+            size: metadata.len(),
+        });
+        files.len() - 1
+    };
+    let key = options[position]
+        .split_once('=')
+        .map_or("", |(key, _)| &options[position][..=key.len()]);
+    let placeholder = format!("{key}/tmp/cfmpeg/inputs/filter_{index}.{extension}");
+    // Preserve quoting on style strings, including commas. A colon escaped
+    // through both levels may have split the raw path into several pieces.
+    let end = position + raw.len() - options.len();
+    raw.splice(position..=end, [placeholder.as_str()]);
+    Ok(raw.join(":"))
 }
 
 /// Splits at the separators that are neither inside single quotes nor escaped
@@ -201,7 +330,7 @@ fn split_unquoted<'a>(text: &'a str, separators: &[char]) -> Vec<&'a str> {
     for (index, character) in text.char_indices() {
         if escaped {
             escaped = false;
-        } else if character == '\\' {
+        } else if !quoted && character == '\\' {
             escaped = true;
         } else if character == '\'' {
             quoted = !quoted;
@@ -282,7 +411,7 @@ mod tests {
     }
 
     #[test]
-    fn refuses_filters_that_read_local_files() {
+    fn refuses_filters_that_read_local_files_in_lavfi_inputs() {
         for (graph, filter, path) in [
             ("subtitles=subs.srt", "subtitles", "subs.srt"),
             (
@@ -340,12 +469,12 @@ mod tests {
                 "C:/subs/a.srt",
             ),
         ] {
-            let error = ensure_graph_works_remotely("-vf", graph).expect_err(graph);
+            let error = ensure_graph_works_remotely("-i", graph).expect_err(graph);
 
             assert_eq!(
                 error.to_string(),
                 format!(
-                    "`-vf` is not supported for remote execution yet: the `{filter}` filter reads the local path `{path}`, which the worker never receives; run this command with `--local`"
+                    "`-i` is not supported for remote execution yet: the `{filter}` filter reads the local path `{path}`, which the worker never receives; run this command with `--local`"
                 ),
                 "{graph}"
             );

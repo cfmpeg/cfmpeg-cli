@@ -23,11 +23,19 @@ pub struct CreateJobRequest {
     pub allow_segmented_upload: bool,
     pub ffmpeg_args: Vec<String>,
     pub inputs: Vec<JobInput>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub filter_files: Vec<JobFilterFile>,
     pub outputs: Vec<String>,
     #[serde(skip_serializing_if = "RemoteExecutionOptions::is_empty")]
     pub execution: RemoteExecutionOptions,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub output_delivery: Option<OutputDeliveryRequest>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct JobFilterFile {
+    pub filename: String,
+    pub size_bytes: u64,
 }
 
 #[derive(Debug, Serialize)]

@@ -30,6 +30,7 @@ pub enum Overwrite {
 pub struct ParsedCommand {
     pub inputs: Vec<Input>,
     pub outputs: Vec<Output>,
+    pub filter_files: Vec<local_references::SubtitleFile>,
     pub sandbox_args: Vec<String>,
     pub overwrite: Overwrite,
 }
@@ -42,6 +43,7 @@ pub struct ParsedCommand {
 pub fn parse_ffmpeg_args(args: &[String]) -> Result<ParsedCommand> {
     let mut inputs = Vec::new();
     let mut outputs = Vec::new();
+    let mut filter_files = Vec::new();
     let mut sandbox_args = Vec::new();
     let mut input_counter = 0usize;
     // ffmpeg applies options to the next input or output that follows them.
@@ -136,6 +138,18 @@ pub fn parse_ffmpeg_args(args: &[String]) -> Result<ParsedCommand> {
                 let value = tokens.next().ok_or_else(|| {
                     CfmpegError::ParseError(format!("{arg} requires an argument"))
                 })?;
+                if matches!(option.name, "vf" | "filter_complex" | "lavfi")
+                    || arg == "-filter"
+                    || arg.starts_with("-filter:v")
+                {
+                    sandbox_args.push(arg.clone());
+                    sandbox_args.push(local_references::rewrite_graph(
+                        arg,
+                        value,
+                        Some(&mut filter_files),
+                    )?);
+                    continue;
+                }
                 local_references::ensure_option_works_remotely(arg, option.name, Some(value))?;
 
                 match option.name {
@@ -179,6 +193,7 @@ pub fn parse_ffmpeg_args(args: &[String]) -> Result<ParsedCommand> {
 
     Ok(ParsedCommand {
         inputs,
+        filter_files,
         outputs,
         sandbox_args,
         overwrite,
@@ -409,6 +424,88 @@ mod tests {
         assert!(error
             .to_string()
             .contains("the `movie` filter reads the local path `clip.mp4`"));
+    }
+
+    #[test]
+    fn rewrites_only_subtitle_paths_in_remote_video_graphs() {
+        let dir = tempfile::tempdir().unwrap();
+        let srt = dir.path().join("my [one],two;three.SRT");
+        let ass = dir.path().join("style.ass");
+        fs::write(&srt, "test").unwrap();
+        fs::write(&ass, "test").unwrap();
+        let srt = srt.display();
+        let ass = ass.display();
+        for flag in [
+            "-vf",
+            "-filter:v",
+            "-filter:v:0",
+            "-filter_complex",
+            "-lavfi",
+        ] {
+            let graph = format!("[0:v]scale=640:-2, subtitles@one=filename='{srt}':force_style='Fontsize=24,Outline=2'[a];[a]ass=f={ass},subtitles='{srt}'[out]");
+            let parsed = parse_after_url_input(&[flag, &graph, "out.mp4"]).unwrap();
+            assert_eq!(parsed.filter_files.len(), 2);
+            assert_eq!(parsed.filter_files[0].size, 4);
+            assert_eq!(parsed.sandbox_args[3], "[0:v]scale=640:-2, subtitles@one=filename=/tmp/cfmpeg/inputs/filter_0.srt:force_style='Fontsize=24,Outline=2'[a];[a]ass=f=/tmp/cfmpeg/inputs/filter_1.ass,subtitles=/tmp/cfmpeg/inputs/filter_0.srt[out]");
+        }
+    }
+
+    #[test]
+    fn handles_escaped_filter_paths_and_deduplicates_across_graphs() {
+        let dir = tempfile::tempdir().unwrap();
+        for (name, encoded) in [
+            ("captions,one.vtt", r"captions\,one.vtt"),
+            ("it's.ssa", r"it\\\'s.ssa"),
+            #[cfg(unix)]
+            ("one:two.srt", r"one\\:two.srt"),
+            #[cfg(unix)]
+            ("one:two.srt", r"one\:two.srt"),
+        ] {
+            let path = dir.path().join(name);
+            fs::write(&path, "text").unwrap();
+            let graph = format!("subtitles={}:alpha=1", dir.path().join(encoded).display());
+            let parsed =
+                parse_after_url_input(&["-vf", &graph, "-filter:v", &graph, "out.mp4"]).unwrap();
+            assert_eq!(parsed.filter_files.len(), 1);
+            assert_eq!(parsed.filter_files[0].path, path);
+            assert_eq!(parsed.sandbox_args[3], parsed.sandbox_args[5]);
+            assert!(parsed.sandbox_args[3].ends_with(":alpha=1"));
+        }
+    }
+
+    #[test]
+    fn refuses_unsupported_subtitle_files_before_submission() {
+        for (graph, expected) in [
+            ("subtitles=movie.mkv", ".srt, .ass, .ssa or .vtt"),
+            ("ass=missing.ass", "cannot read subtitle file"),
+            ("subtitles=a.srt:fontsdir=fonts", "fontsdir"),
+            ("subtitles=a.srt:320x240:fonts", "fontsdir"),
+            (r"subtitles=https\://example.test/a.srt", "URL"),
+            ("subtitles=filename=a.srt:f=b.srt", "one filename"),
+        ] {
+            let error = parse_after_url_input(&["-vf", graph, "out.mp4"]).unwrap_err();
+            assert!(error.to_string().contains(expected), "{error}");
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let files: Vec<_> = (0..11)
+            .map(|i| {
+                let path = dir.path().join(format!("{i}.srt"));
+                fs::write(&path, "text").unwrap();
+                format!("subtitles={}", path.display())
+            })
+            .collect();
+        assert!(parse_after_url_input(&["-vf", &files.join(","), "out.mp4"])
+            .unwrap_err()
+            .to_string()
+            .contains("10 subtitle"));
+        fs::File::create(dir.path().join("0.srt"))
+            .unwrap()
+            .set_len(10 * 1024 * 1024 + 1)
+            .unwrap();
+        assert!(parse_after_url_input(&["-vf", &files[0], "out.mp4"])
+            .unwrap_err()
+            .to_string()
+            .contains("10 MiB"));
     }
 
     #[test]

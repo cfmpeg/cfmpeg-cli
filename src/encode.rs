@@ -2,8 +2,9 @@
 
 use crate::api::{
     ApiClient, CompleteIngestRequest, CompletedMultipartUpload, CreateJobRequest,
-    CreateJobResponse, IngestMode, InputSource, JobExecution, JobInput, JobOutputResponse,
-    JobStatus, OutputDeliveryMode, OutputDeliveryRequest, StartJobRequest, UploadMethod,
+    CreateJobResponse, IngestMode, InputSource, JobExecution, JobFilterFile, JobInput,
+    JobOutputResponse, JobStatus, OutputDeliveryMode, OutputDeliveryRequest, StartJobRequest,
+    UploadMethod,
 };
 use crate::config::Config;
 use crate::error::{CfmpegError, Result};
@@ -60,7 +61,12 @@ pub(super) async fn run(ffmpeg_args: &[String], options: EncodeOptions) -> Resul
 
     let parsed = parser::parse_ffmpeg_args(ffmpeg_args)?;
     if !options.no_download {
-        local_output::preflight(&parsed.inputs, &parsed.outputs, parsed.overwrite)?;
+        let mut inputs = parsed.inputs.clone();
+        inputs.extend(parsed.filter_files.iter().map(|file| Input::LocalFile {
+            path: file.path.clone(),
+            size: file.size,
+        }));
+        local_output::preflight(&inputs, &parsed.outputs, parsed.overwrite)?;
     }
 
     let fallback = fallback_policy(
@@ -183,14 +189,23 @@ fn create_job_request(
         .map(|output| output.remote_name.clone())
         .collect();
 
+    let allow_segmented_upload = options.allow_segmented_upload && parsed.filter_files.is_empty();
     CreateJobRequest {
+        filter_files: parsed
+            .filter_files
+            .iter()
+            .map(|file| JobFilterFile {
+                filename: transfer::file_name_or(&file.path, "subtitle"),
+                size_bytes: file.size,
+            })
+            .collect(),
         ffmpeg_args: parsed.sandbox_args.clone(),
         auto_prepare: true,
-        allow_segmented_upload: options.allow_segmented_upload,
+        allow_segmented_upload,
         inputs: job_inputs,
         outputs,
         execution: effective_remote.clone(),
-        output_delivery: (options.allow_segmented_upload
+        output_delivery: (allow_segmented_upload
             && !options.no_download
             && parsed.outputs.len() == 1)
             .then_some(OutputDeliveryRequest {
@@ -246,6 +261,14 @@ async fn run_remote_job(
     wait_timeout_seconds: u64,
     job_completed: &Cell<bool>,
 ) -> Result<JobOutcome> {
+    if !parsed.filter_files.is_empty()
+        && (job.ingest.mode != IngestMode::Durable
+            || job.output_delivery.mode == OutputDeliveryMode::ProgressiveBatches)
+    {
+        return Err(CfmpegError::Protocol(
+            "subtitle jobs require durable uploads and final output delivery".into(),
+        ));
+    }
     if job.ingest.mode == IngestMode::SegmentedUpload && !options.allow_segmented_upload {
         return Err(CfmpegError::Protocol(
             "server requested segmented upload without --cf-segmented-upload".into(),
@@ -277,6 +300,7 @@ async fn run_remote_job(
             Input::LocalFile { path, .. } => Some(path.as_path()),
             Input::Special(_) | Input::Url(_) => None,
         })
+        .chain(parsed.filter_files.iter().map(|file| file.path.as_path()))
         .collect();
 
     let prepare = async {
@@ -641,6 +665,7 @@ mod tests {
         ] {
             let parsed = ParsedCommand {
                 inputs: vec![input],
+                filter_files: vec![],
                 outputs: vec![],
                 sandbox_args: vec![],
                 overwrite: Overwrite::Allowed,
@@ -652,6 +677,41 @@ mod tests {
             );
             assert_eq!(serde_json::to_value(request).unwrap()["auto_prepare"], true);
         }
+    }
+
+    #[test]
+    fn subtitle_request_declares_files_separately_and_disables_segmentation() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("cap.srt");
+        std::fs::write(&file, "captions").unwrap();
+        let args = [
+            "-i".into(),
+            "https://example.test/input.mov".into(),
+            "-vf".into(),
+            format!("subtitles={}", file.display()),
+            "out.mp4".into(),
+        ];
+        let parsed = crate::parser::parse_ffmpeg_args(&args).unwrap();
+        let options = super::EncodeOptions {
+            allow_segmented_upload: true,
+            ..Default::default()
+        };
+        let request = serde_json::to_value(super::create_job_request(
+            &parsed,
+            &options.remote,
+            &options,
+        ))
+        .unwrap();
+        assert_eq!(
+            request["filter_files"],
+            serde_json::json!([{"filename":"cap.srt","size_bytes":8}])
+        );
+        assert_eq!(
+            request["ffmpeg_args"][3],
+            "subtitles=/tmp/cfmpeg/inputs/filter_0.srt"
+        );
+        assert!(request.get("allow_segmented_upload").is_none());
+        assert!(request.get("output_delivery").is_none());
     }
 
     #[test]

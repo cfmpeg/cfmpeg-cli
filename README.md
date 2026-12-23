@@ -106,6 +106,7 @@ cfmpeg --remote -i https://test-videos.co.uk/vids/bigbuckbunny/mp4/h264/360/Big_
 - **Opt-in local fallback** — with `--allow-fallback`, cfmpeg runs local ffmpeg when remote execution is unavailable (see [Local Fallback](#local-fallback))
 - **Automatic output delivery** — completed outputs are downloaded back to your local filesystem, and a file only appears at its destination once it is complete
 - **Cancellation** — Ctrl-C requests cancellation and reports whether the server confirmed it (see [Interrupting a Job](#interrupting-a-job))
+- **Subtitles** — `-vf subtitles=captions.srt` uploads the file and draws it on the video. Works with `subtitles` and `ass`, up to 10 `.srt`, `.ass`, `.ssa` or `.vtt` files of 10 MiB each
 - **URL passthrough** — remote URLs are fetched directly by the container, no upload needed
 
 ## Authentication
@@ -204,7 +205,7 @@ Remote runs refuse the following before anything is uploaded or billed, with an 
 - **Attachments and preset files:** `-attach`, `-fpre`, `-pre`, `-vpre`, `-apre`, `-spre`.
 - **Options that write a side file:** `-vstats`, `-vstats_file`, `-sdp_file`, `-dump_attachment`, `-stats_enc_pre`, `-stats_enc_post`, `-stats_mux_pre`, `-print_graphs_file`, and `-progress` to a file.
 - **Values read from local files:** `-filter_script`, `-filter_complex_script`, and `-/option file` (for example `-/filter:v graph.txt`).
-- **Filters that read a local file,** in `-vf`, `-af`, `-filter`, `-filter_complex` and `-lavfi`: `subtitles`, `ass`, `movie`, `amovie`, `lut3d`/`lut1d` with a file, `drawtext` with `fontfile` or `textfile`, `sofalizer`, `arnndn`, `removelogo`, `sendcmd`/`asendcmd` with a command file, and `curves` with `psfile`.
+- **Filters that read a local file,** in `-vf`, `-af`, `-filter`, `-filter_complex` and `-lavfi`: `movie`, `amovie`, `lut3d`/`lut1d` with a file, `drawtext` with `fontfile` or `textfile`, `sofalizer`, `arnndn`, `removelogo`, `sendcmd`/`asendcmd` with a command file, and `curves` with `psfile`. Subtitle files work, but not `fontsdir`, or `subtitles` reading a video file such as an `.mkv`.
 - **List and stream inputs:** concat file lists (`-f concat`), stdin, `pipe:` and `/dev/` inputs.
 - **Most generated inputs:** `-f lavfi -i <graph>` works for graphs that start with `color=`, `testsrc`, `anullsrc` or `nullsrc`; other lavfi sources are refused.
 - **Outputs that write more than the named file:** HLS and DASH (`-f hls`, `.m3u8`, `-f dash`, `.mpd`), the segment muxers (`-f segment`, `-f stream_segment`, `-f ssegment`), `-f tee`, and the Smooth Streaming, HDS and WebM chunk muxers.

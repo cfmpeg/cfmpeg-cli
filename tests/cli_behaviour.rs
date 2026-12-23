@@ -177,6 +177,9 @@ fn serve(stream: TcpStream, scenario: &Scenario, origin: &str, requests: &Mutex<
         if reader.read_exact(&mut body).is_err() {
             return;
         }
+        if request_line.starts_with("PUT /subtitle ") {
+            assert_eq!(body, b"caption bytes");
+        }
         if request_line.starts_with("POST /stream ") {
             if let Some(original) = scenario.expected_mp4 {
                 assert!(!chunked && mp4_type);
@@ -256,7 +259,7 @@ fn serve(stream: TcpStream, scenario: &Scenario, origin: &str, requests: &Mutex<
             });
             json(200, "{}")
         }
-        ("PUT /segments/0", _) => json(200, "{}"),
+        ("PUT /segments/0" | "PUT /subtitle", _) => json(200, "{}"),
         ("POST /stream", _) => json(scenario.stream, r#"{"error":"stream refused"}"#),
         ("POST /v1/jobs/job_1/start", _) => json(scenario.start.0, scenario.start.1),
         ("POST /v1/jobs/job_1/ingest/complete", _) => {
@@ -410,6 +413,49 @@ fn downloads_the_output_through_a_temporary_file() {
     assert!(output.status.success(), "{}", stderr(&output));
     assert_eq!(fs::read(&target).expect("read output"), ENCODED);
     assert_eq!(file_names(outputs.path()), vec!["out.mp4"]);
+}
+
+#[test]
+fn protects_subtitle_uploads_from_output_overwrites() {
+    let api = MockApi::start(Scenario::default());
+    let (config, outputs) = workspace();
+    fs::write(outputs.path().join("cap.srt"), "captions").unwrap();
+    let output = cfmpeg(&api.api_base(), config.path())
+        .current_dir(outputs.path())
+        .args(["-i", INPUT_URL, "-vf", "subtitles=cap.srt", "cap.srt"])
+        .output()
+        .unwrap();
+    assert!(
+        stderr(&output).contains("same as Input"),
+        "{}",
+        stderr(&output)
+    );
+    assert!(api.requests().is_empty());
+}
+
+#[test]
+fn uploads_subtitles_after_media_in_the_target_list() {
+    let api = MockApi::start(Scenario {
+        create: (
+            200,
+            r#"{"job_id":"job_1","prepared":true,"uploads":[
+            {"file_id":1,"filename":"in.mp4","upload_url":"{origin}/segments/0","method":"direct","part_size":0,"part_urls":[]},
+            {"file_id":2,"filename":"cap.srt","upload_url":"{origin}/subtitle","method":"direct","part_size":0,"part_urls":[]}
+        ]}"#,
+        ),
+        ..Scenario::default()
+    });
+    let (config, outputs) = workspace();
+    fs::write(outputs.path().join("cap.srt"), b"caption bytes").unwrap();
+    fs::write(outputs.path().join("in.mp4"), b"media").unwrap();
+    let output = cfmpeg(&api.api_base(), config.path())
+        .current_dir(outputs.path())
+        .args(["-i", "in.mp4", "-vf", "subtitles=cap.srt", "out.mp4"])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert!(api.requests().contains(&"PUT /subtitle".to_string()));
+    assert!(api.requests().contains(&"PUT /segments/0".to_string()));
 }
 
 #[test]
@@ -641,7 +687,7 @@ fn unknown_options_and_unsupported_outputs_fail_before_any_request() {
         ),
         (
             &["-i", INPUT_URL, "-vf", "subtitles=subs.srt", "out.mp4"][..],
-            "the `subtitles` filter reads the local path `subs.srt`",
+            "cannot read subtitle file `subs.srt`",
         ),
         (
             &["-i", INPUT_URL, "-attach", "font.ttf", "out.mkv"][..],
@@ -1645,6 +1691,26 @@ mod unix {
 
         assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
         assert!(!log.exists());
+    }
+
+    #[test]
+    fn keeps_original_subtitle_graph_locally_and_on_fallback() {
+        for flag in ["--local", "--allow-fallback"] {
+            let (config, outputs) = workspace();
+            let (script, log) = fake_ffmpeg(config.path());
+            fs::write(outputs.path().join("cap.srt"), "captions").unwrap();
+            let result = cfmpeg(&unreachable_api_base(), config.path())
+                .current_dir(outputs.path())
+                .env("CFMPEG_FFMPEG_BINARY", &script)
+                .args([flag, "-i", INPUT_URL, "-vf", "subtitles=cap.srt", "out.mp4"])
+                .output()
+                .unwrap();
+            assert_eq!(result.status.code(), Some(7), "{}", stderr(&result));
+            assert_eq!(
+                fs::read_to_string(log).unwrap().trim(),
+                format!("-i {INPUT_URL} -vf subtitles=cap.srt out.mp4")
+            );
+        }
     }
 
     #[test]
